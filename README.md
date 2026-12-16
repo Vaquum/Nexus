@@ -115,6 +115,8 @@ class Strategy(Strategy):
         return []
 ```
 
+`signal.get('_probs')` carries the producer's probability for the prediction, or `None` when the producer published none, as a majority-vote cohort does.
+
 5. Validate the manifest and configure the instance identity:
 
 ```python

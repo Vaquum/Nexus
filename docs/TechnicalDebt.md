@@ -1058,3 +1058,94 @@ TD-086 made the outcome-dedup durable by moving `processed_outcome_ids` and `pro
 
 **When to fix**: Alongside the TD-097 dedup-retention work, or if a restart-redelivery duplicate log proves noisy.
 **Migration**: Fold the fund-transaction dedup into the same bounded-retention scheme chosen for TD-097 (evict beyond the replay/redelivery window), and — if restart idempotence is wanted — persist it on `InstanceState` next to `processed_outcome_ids`.
+
+---
+
+## TD-099: A NaN `probability` fails the prediction tick on every poll
+
+**Origin**: Greybeard pre-PR review (#121)
+**Severity**: Medium (a single NaN row stops a series reaching its strategy until a newer row arrives)
+**Module**: `nexus/strategy/predict_loop.py`
+
+`_resolve_signal` converts a non-null `probability` with `float()` and places it in `Signal.values`. `Signal` rejects values that aren't finite, so a NaN probability raises `ValueError: values['_probs'] must be finite`. The scheduler logs `predict tick failed`, and because `_last_ts` is set only after a successful dispatch, the same row fails again on every poll. This is the failure #121 fixed for a null probability, reached through a different value.
+
+**When to fix**: Before any producer can emit a NaN probability into the Conduit cache.
+**Migration**: Treat a non-finite probability the way a null one is treated, so the prediction still reaches the strategy, and cover it with a test on both the scheduled path and `tick_once`.
+
+---
+
+## TD-100: A `probability` outside 0 to 1 reaches the strategy unchecked
+
+**Origin**: Greybeard pre-PR review (#121)
+**Severity**: Low (no strategy in the repository reads `_probs`)
+**Module**: `nexus/strategy/predict_loop.py`
+
+A usable row with a probability of `1.7` or `-0.2` is dispatched with that value in `_probs`. Nothing between the Conduit cache and the strategy checks the range.
+
+**When to fix**: When a strategy starts using `_probs` for decisions or sizing.
+**Migration**: Decide whether an out-of-range probability is dropped to `None`, rejected with the row, or passed through, and add the check and test in `_resolve_signal`.
+
+---
+
+## TD-101: Invalid prediction branches use different retry rules
+
+**Origin**: Greybeard pre-PR review (#121)
+**Severity**: Low (log noise only)
+**Module**: `nexus/strategy/predict_loop.py`
+
+A null prediction records the row's `ts` in `_last_ts`, so it is logged once and skipped afterwards. A non-binary prediction returns without recording it, so the same row logs `non-binary prediction, skipping tick` on every poll until a newer row arrives.
+
+**When to fix**: Alongside TD-102.
+**Migration**: Give every skip branch for an invalid row one rule for whether the row counts as seen.
+
+---
+
+## TD-102: `_resolve_signal` writes `_last_ts`
+
+**Origin**: Greybeard pre-PR review (#121)
+**Severity**: Low (structural)
+**Module**: `nexus/strategy/predict_loop.py`
+
+`_tick` records `_last_ts` after a dispatch, and `_resolve_signal` now also records it for a null prediction. The dedupe state therefore has two writers, one inside a method whose other branches only read and return `None`.
+
+**When to fix**: Alongside TD-101.
+**Migration**: Let `_resolve_signal` report a skipped row together with whether it counts as seen, and keep `_tick` as the only writer of `_last_ts`.
+
+---
+
+## TD-103: A row re-published at an already-seen `ts` is ignored
+
+**Origin**: Pre-PR integrity review (#121)
+**Severity**: Low (depends on Furnace re-publishing a timestamp, which is unverified)
+**Module**: `nexus/strategy/predict_loop.py`
+
+Dedupe keys on `ts` alone. If Furnace publishes a row, then re-publishes the same `ts` with a corrected prediction, the correction is never read. This held already for dispatched rows; since #121 it also holds for a row first published with a null prediction.
+
+**When to fix**: If Furnace is found to rewrite rows at an existing `ts`.
+**Migration**: Confirm Furnace's rewrite behavior; if it rewrites, key dedupe on the row content or a Furnace-supplied revision as well as `ts`.
+
+---
+
+## TD-104: Null-row tests depend on private `PredictLoop` internals
+
+**Origin**: Greybeard pre-PR review (#121)
+**Severity**: Low (test maintenance)
+**Module**: `tests/test_predict_loop.py`
+
+`_count_polls` replaces the private `_resolve_signal` on the loop instance behind a `type: ignore[method-assign]`, and `test_null_prediction_skips_dispatch_and_is_not_retried` asserts on the private `_last_ts`. Renaming or restructuring either breaks the tests with no change in behavior.
+
+**When to fix**: When `PredictLoop` exposes a poll count or another observable for tests.
+**Migration**: Count polls through a public seam that every poll passes, rather than the context provider, which runs only after a row resolves, and assert on observable behavior: dispatch counts and log records.
+
+---
+
+## TD-105: Scheduler null-row tests wait on real polls
+
+**Origin**: Greybeard pre-PR review (#121)
+**Severity**: Low (about 6 seconds of suite time; some CI timing risk, compare #89)
+**Module**: `tests/test_predict_loop.py`
+
+`test_scheduler_null_probability_reaches_on_signal_once` and `test_scheduler_null_prediction_warns_once` start the scheduler and wait for three real polls at a one-second interval, with a five-second limit.
+
+**When to fix**: If the suite's run time or CI timing becomes a problem.
+**Migration**: Drive the scheduler from an injected clock or a shorter interval so the tests do not depend on wall-clock time.
