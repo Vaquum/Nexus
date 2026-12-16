@@ -410,11 +410,13 @@ class PredictLoop:
         if close is None:
             return None
 
+        probability = row['probability']
+
         signal = Signal(
             predictor_fn_id=f'{binding.strategy_id}:{series}',
             values={
                 '_preds': prediction,
-                '_probs': float(row['probability']),
+                '_probs': None if probability is None else float(probability),
                 'close': float(close),
             },
             timestamp=self._clock(),

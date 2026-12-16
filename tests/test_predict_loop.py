@@ -285,6 +285,38 @@ class TestPredictLoopTick:
 
         assert runner.dispatch_signal.call_count == 0
 
+    def test_null_probability_dispatches_with_none_probs(self, tmp_path: Path) -> None:
+
+        '''
+        A row without a probability reaches the strategy with `_probs` set to None.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir = tmp_path / 'conduit'
+        arrow_dir = tmp_path / 'arrow'
+        conduit_dir.mkdir()
+        arrow_dir.mkdir()
+        _write_manifest(conduit_dir, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': 1, 'probability': None, 'reason_code': 0},
+            ],
+        )
+        _write_arrow_frame(arrow_dir)
+
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_count == 1
+        signal = runner.dispatch_signal.call_args[0][1]
+        assert signal.get('_preds') == 1
+        assert '_probs' in signal.values
+        assert signal.get('_probs') is None
+
     def test_z_suffixed_generated_at_is_parsed(self, tmp_path: Path) -> None:
         '''A `Z`-suffixed manifest timestamp parses as UTC and dispatches.'''
 
