@@ -317,6 +317,38 @@ class TestPredictLoopTick:
         assert '_probs' in signal.values
         assert signal.get('_probs') is None
 
+    def test_null_prediction_skips_dispatch_and_is_not_retried(
+        self,
+        tmp_path: Path,
+    ) -> None:
+
+        '''
+        A row without a prediction is skipped and its timestamp is recorded so the next tick ignores it.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir = tmp_path / 'conduit'
+        arrow_dir = tmp_path / 'arrow'
+        conduit_dir.mkdir()
+        arrow_dir.mkdir()
+        _write_manifest(conduit_dir, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': None, 'probability': 0.85, 'reason_code': 0},
+            ],
+        )
+        _write_arrow_frame(arrow_dir)
+
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+        binding = _binding()
+
+        loop.tick_once(binding)
+
+        assert runner.dispatch_signal.call_count == 0
+        assert loop._last_ts[(binding.strategy_id, binding.series)] == _TS
+
     def test_z_suffixed_generated_at_is_parsed(self, tmp_path: Path) -> None:
         '''A `Z`-suffixed manifest timestamp parses as UTC and dispatches.'''
 

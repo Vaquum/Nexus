@@ -396,6 +396,14 @@ class PredictLoop:
         if ts <= self._last_ts.get(key, -1):
             return None
 
+        if row['prediction'] is None:
+            _log.warning(
+                'null prediction, skipping tick',
+                extra={'series': series, 'ts': ts},
+            )
+            self._last_ts[key] = ts
+            return None
+
         prediction = int(row['prediction'])
         if prediction not in (0, 1):
             _log.warning(
