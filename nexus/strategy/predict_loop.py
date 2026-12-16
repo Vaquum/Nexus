@@ -420,7 +420,13 @@ class PredictLoop:
             return None
 
         probability = row['probability']
-        probs = None if probability is None or not math.isfinite(probability) else float(probability)
+        probs = None if probability is None else float(probability)
+        if probs is not None and not math.isfinite(probs):
+            _log.warning(
+                'non-finite probability, dispatching without it',
+                extra={'series': series, 'ts': ts, 'probability': str(probs)},
+            )
+            probs = None
 
         signal = Signal(
             predictor_fn_id=f'{binding.strategy_id}:{series}',

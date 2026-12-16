@@ -32,6 +32,7 @@ _CLOSE = 70500.0
 _POLL_COUNT = 3
 _WAIT_SECONDS = 5
 _MISSING_PROBABILITIES = [None, float('nan')]
+_NON_FINITE_WARNING = 'non-finite probability, dispatching without it'
 
 
 def _fixed_clock(moment: datetime) -> Callable[[], datetime]:
@@ -366,15 +367,20 @@ class TestPredictLoopTick:
         assert '_probs' in signal.values
         assert signal.get('_probs') is None
 
-    @pytest.mark.parametrize('probability', _MISSING_PROBABILITIES)
+    @pytest.mark.parametrize(
+        ('probability', 'warnings'),
+        [(None, 0), (float('nan'), 1)],
+    )
     def test_null_probability_reaches_on_signal_once(
         self,
         tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
         probability: float | None,
+        warnings: int,
     ) -> None:
 
         '''
-        A row with a null or NaN probability reaches `on_signal` once however many times it is polled.
+        A row with a null or NaN probability reaches `on_signal` once however many times it is polled, and only a NaN is logged.
         '''
 
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -390,11 +396,14 @@ class TestPredictLoopTick:
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
         binding = _binding()
 
-        for _ in range(_POLL_COUNT):
-            loop.tick_once(binding)
+        with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            for _ in range(_POLL_COUNT):
+                loop.tick_once(binding)
 
+        logged = [r for r in caplog.records if r.message == _NON_FINITE_WARNING]
         assert strategy.on_signal.call_count == 1
         assert strategy.on_signal.call_args[0][0].get('_probs') is None
+        assert len(logged) == warnings
 
     def test_null_prediction_skips_dispatch_and_is_not_retried(
         self,
