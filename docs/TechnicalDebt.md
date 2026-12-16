@@ -1061,7 +1061,9 @@ TD-086 made the outcome-dedup durable by moving `processed_outcome_ids` and `pro
 
 ---
 
-## TD-099: A NaN `probability` fails the prediction tick on every poll
+## TD-099: A NaN `probability` fails the prediction tick on every poll — RESOLVED
+
+**Status**: Resolved in v0.76.3. `_resolve_signal` treats a non-finite probability as missing, so `_probs` is `None` and the prediction reaches the strategy.
 
 **Origin**: Greybeard pre-PR review (#121)
 **Severity**: Medium (a single NaN row stops a series reaching its strategy until a newer row arrives)

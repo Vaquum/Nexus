@@ -939,10 +939,10 @@
 
 ### Fix
 
-- Fix the [prediction loop](nexus/strategy/predict_loop.py) failing on every poll when a usable row carries no `probability`; the signal now carries `_probs` as `None` and the prediction reaches the strategy
+- Fix the [prediction loop](nexus/strategy/predict_loop.py) failing on every poll when a usable row carries no `probability` or a NaN `probability`; the signal now carries `_probs` as `None` and the prediction reaches the strategy
 - Fix the [prediction loop](nexus/strategy/predict_loop.py) failing on every poll when a usable row carries no `prediction`; the row is logged as `null prediction, skipping tick` and its `ts` is recorded so it is not retried
 
 ### Update
 
 - Update [`README.md`](README.md) to state that `_probs` is `None` when the producer published no probability
-- Update [`docs/TechnicalDebt.md`](docs/TechnicalDebt.md) with TD-099 to TD-105 from the pre-PR review of the null prediction row fix
+- Update [`docs/TechnicalDebt.md`](docs/TechnicalDebt.md) with TD-099 to TD-105 from the pre-PR review of the null prediction row fix; TD-099 is recorded as resolved
