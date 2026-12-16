@@ -31,6 +31,7 @@ _TS = 1_700_000_000_000_000_000
 _CLOSE = 70500.0
 _POLL_COUNT = 3
 _WAIT_SECONDS = 5
+_MISSING_PROBABILITIES = [None, float('nan')]
 
 
 def _fixed_clock(moment: datetime) -> Callable[[], datetime]:
@@ -365,10 +366,15 @@ class TestPredictLoopTick:
         assert '_probs' in signal.values
         assert signal.get('_probs') is None
 
-    def test_null_probability_reaches_on_signal_once(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('probability', _MISSING_PROBABILITIES)
+    def test_null_probability_reaches_on_signal_once(
+        self,
+        tmp_path: Path,
+        probability: float | None,
+    ) -> None:
 
         '''
-        A row without a probability reaches `on_signal` once however many times it is polled.
+        A row with a null or NaN probability reaches `on_signal` once however many times it is polled.
         '''
 
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -376,7 +382,7 @@ class TestPredictLoopTick:
         _write_conduit_frame(
             conduit_dir,
             rows=[
-                {'ts': _TS, 'prediction': 1, 'probability': None, 'reason_code': 0},
+                {'ts': _TS, 'prediction': 1, 'probability': probability, 'reason_code': 0},
             ],
         )
 
@@ -821,13 +827,15 @@ class TestPredictLoopScheduler:
 
         assert runner.dispatch_signal.call_args[0][0] == 'strat_a'
 
+    @pytest.mark.parametrize('probability', _MISSING_PROBABILITIES)
     def test_scheduler_null_probability_reaches_on_signal_once(
         self,
         tmp_path: Path,
+        probability: float | None,
     ) -> None:
 
         '''
-        On the scheduled path a row without a probability reaches `on_signal` exactly once.
+        On the scheduled path a row with a null or NaN probability reaches `on_signal` exactly once.
         '''
 
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -835,7 +843,7 @@ class TestPredictLoopScheduler:
         _write_conduit_frame(
             conduit_dir,
             rows=[
-                {'ts': _TS, 'prediction': 1, 'probability': None, 'reason_code': 0},
+                {'ts': _TS, 'prediction': 1, 'probability': probability, 'reason_code': 0},
             ],
         )
 

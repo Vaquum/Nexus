@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -419,12 +420,13 @@ class PredictLoop:
             return None
 
         probability = row['probability']
+        probs = None if probability is None or not math.isfinite(probability) else float(probability)
 
         signal = Signal(
             predictor_fn_id=f'{binding.strategy_id}:{series}',
             values={
                 '_preds': prediction,
-                '_probs': None if probability is None else float(probability),
+                '_probs': probs,
                 'close': float(close),
             },
             timestamp=self._clock(),
