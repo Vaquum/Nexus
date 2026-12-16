@@ -1063,7 +1063,7 @@ TD-086 made the outcome-dedup durable by moving `processed_outcome_ids` and `pro
 
 ## TD-099: A NaN `probability` fails the prediction tick on every poll — RESOLVED
 
-**Status**: Resolved in v0.76.3. `_resolve_signal` treats a non-finite probability as missing, so `_probs` is `None` and the prediction reaches the strategy.
+**Status**: Resolved in v0.76.3. `_resolve_signal` treats a non-finite probability as missing and logs `non-finite probability, dispatching without it`, so `_probs` is `None` and the prediction reaches the strategy.
 
 **Origin**: Greybeard pre-PR review (#121)
 **Severity**: Medium (a single NaN row stops a series reaching its strategy until a newer row arrives)
@@ -1144,10 +1144,10 @@ Dedupe keys on `ts` alone. If Furnace publishes a row, then re-publishes the sam
 ## TD-105: Scheduler null-row tests wait on real polls
 
 **Origin**: Greybeard pre-PR review (#121)
-**Severity**: Low (about 6 seconds of suite time; some CI timing risk, compare #89)
+**Severity**: Low (about 8 seconds of suite time; some CI timing risk, compare #89)
 **Module**: `tests/test_predict_loop.py`
 
-`test_scheduler_null_probability_reaches_on_signal_once` and `test_scheduler_null_prediction_warns_once` start the scheduler and wait for three real polls at a one-second interval, with a five-second limit.
+`test_scheduler_null_probability_reaches_on_signal_once` and `test_scheduler_null_prediction_warns_once` start the scheduler and wait for three real polls at a one-second interval, with a five-second limit. The first is parametrized over a null and a NaN probability, so the scheduler starts three times.
 
 **When to fix**: If the suite's run time or CI timing becomes a problem.
 **Migration**: Drive the scheduler from an injected clock or a shorter interval so the tests do not depend on wall-clock time.

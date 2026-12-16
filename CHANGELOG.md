@@ -939,7 +939,7 @@
 
 ### Fix
 
-- Fix the [prediction loop](nexus/strategy/predict_loop.py) failing on every poll when a usable row carries no `probability` or a NaN `probability`; the signal now carries `_probs` as `None` and the prediction reaches the strategy
+- Fix the [prediction loop](nexus/strategy/predict_loop.py) failing on every poll when a usable row carries no `probability` or a NaN `probability`; the signal now carries `_probs` as `None`, a NaN is logged as `non-finite probability, dispatching without it`, and the prediction reaches the strategy
 - Fix the [prediction loop](nexus/strategy/predict_loop.py) failing on every poll when a usable row carries no `prediction`; the row is logged as `null prediction, skipping tick` and its `ts` is recorded so it is not retried
 
 ### Update
