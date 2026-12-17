@@ -964,8 +964,8 @@
 ### Fix
 
 - Fix the [prediction loop](nexus/strategy/predict_loop.py) dispatching a fractional binary prediction such as 0.7 or -0.4 as 0; it is now logged as `non-binary prediction, skipping tick`
-- Fix the [prediction loop](nexus/strategy/predict_loop.py) repeating a skip warning on every 0.25 s poll of the same bar; each skip is warned once per bar
 - Fix the [prediction loop](nexus/strategy/predict_loop.py) dispatching a strategy's ticks while its series is served under a trade contract other than the one it declares; they are skipped until the declared contract is served again
+- Fix the [prediction loop](nexus/strategy/predict_loop.py) repeating a skip warning on every 0.25 s poll of the same bar; each skip is warned once per bar
 
 ### Update
 
