@@ -84,7 +84,8 @@ def load_trade_contract(conduit_dir: Path, series: str, digest: str) -> dict[str
     '''
 
     manifest = json.loads((conduit_dir / _MANIFEST_NAME).read_text(encoding='utf-8'))
-    entry = manifest.get('series', {}).get(series) if isinstance(manifest, dict) else None
+    listed = manifest.get('series') if isinstance(manifest, dict) else None
+    entry = listed.get(series) if isinstance(listed, dict) else None
     served = entry.get('trade_contract_digest') if isinstance(entry, dict) else None
 
     if served != digest:

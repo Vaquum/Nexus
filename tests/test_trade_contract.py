@@ -132,6 +132,21 @@ class TestLoadTradeContract:
         with pytest.raises(ValueError, match='is served under trade contract None'):
             load_trade_contract(tmp_path, 'other_series', _LIMEN_DIGEST)
 
+    @pytest.mark.parametrize('listed', [[], 'time_15m', None])
+    def test_malformed_series_listing_raises(self, tmp_path: Path, listed: Any) -> None:
+
+        '''
+        A serving manifest whose `series` is not a mapping is refused with a ValueError.
+        '''
+
+        _publish(tmp_path, contract=_CONTRACT)
+        manifest = json.loads((tmp_path / 'serving_manifest.json').read_text())
+        manifest['series'] = listed
+        (tmp_path / 'serving_manifest.json').write_text(json.dumps(manifest))
+
+        with pytest.raises(ValueError, match='is served under trade contract None'):
+            load_trade_contract(tmp_path, _SERIES, _LIMEN_DIGEST)
+
     def test_published_contract_mismatch_raises(self, tmp_path: Path) -> None:
 
         '''
