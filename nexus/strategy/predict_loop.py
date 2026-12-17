@@ -190,6 +190,9 @@ class PredictLoop:
             per-series prediction Arrow frames.
         arrow_dir: Read-only mount holding per-series OHLCV Arrow frames.
         clock: Callable returning the current UTC time, for tests.
+        strategy_params: Params each strategy's callbacks receive, by
+            strategy_id, as built by `StartupSequencer.strategy_params`.
+            A strategy absent from the mapping receives empty params.
     '''
 
     def __init__(
@@ -201,6 +204,7 @@ class PredictLoop:
         conduit_dir: Path = _DEFAULT_CONDUIT_DIR,
         arrow_dir: Path = _DEFAULT_ARROW_DIR,
         clock: Callable[[], datetime] = _utc_now,
+        strategy_params: Mapping[str, StrategyParams] | None = None,
     ) -> None:
         self._runner = runner
         self._signal_bindings = list(signal_bindings)
@@ -209,6 +213,7 @@ class PredictLoop:
         self._conduit_dir = conduit_dir
         self._arrow_dir = arrow_dir
         self._clock = clock
+        self._strategy_params = dict(strategy_params or {})
         self._running = False
         self._lock = threading.Lock()
         self._scheduler_thread: threading.Thread | None = None
@@ -338,7 +343,7 @@ class PredictLoop:
         actions = self._runner.dispatch_signal(
             binding.strategy_id,
             signal,
-            StrategyParams(raw={}),
+            self._strategy_params.get(binding.strategy_id, StrategyParams(raw={})),
             context,
         )
 

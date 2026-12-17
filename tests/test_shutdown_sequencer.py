@@ -36,6 +36,7 @@ from nexus.instance_config import InstanceConfig
 from nexus.startup.shutdown_sequencer import ShutdownSequencer
 from nexus.strategy.action import Action, ActionType
 from nexus.strategy.context import StrategyContext
+from nexus.strategy.params import StrategyParams
 from nexus.strategy.runner import StrategyRunner
 
 _PLACEHOLDER_PATH = Path('/placeholder/strategy_state')
@@ -155,6 +156,29 @@ class TestDispatchShutdown:
         sequencer._dispatch_shutdown()
 
         runner.dispatch_shutdown.assert_called_once()
+
+    def test_dispatch_shutdown_passes_each_strategys_params(self) -> None:
+
+        '''
+        `on_shutdown` receives the strategy's own params, and empty params when it has none.
+        '''
+
+        runner = _make_mock_runner()
+        runner.dispatch_shutdown.return_value = []
+        params = StrategyParams(raw={'trade_contract': {'rule_version': 1}})
+        sequencer = ShutdownSequencer(
+            runner=runner,
+            manifest=_make_manifest((_make_strategy_spec('signed'), _make_strategy_spec('binary'))),
+            state_store=_make_mock_state_store(),
+            state=_make_instance_state(),
+            strategy_state_path=_PLACEHOLDER_PATH,
+            strategy_params={'signed': params},
+        )
+
+        sequencer._dispatch_shutdown()
+
+        received = {call.args[0]: dict(call.args[1].raw) for call in runner.dispatch_shutdown.call_args_list}
+        assert received == {'signed': {'trade_contract': {'rule_version': 1}}, 'binary': {}}
 
     def test_dispatch_shutdown_collects_actions(self) -> None:
         runner = _make_mock_runner()

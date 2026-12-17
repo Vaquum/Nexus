@@ -22,6 +22,7 @@ from nexus.strategy.action import Action, ActionType
 from nexus.strategy.base import Strategy
 from nexus.strategy.context import StrategyContext
 from nexus.strategy.executor import StrategyExecutor
+from nexus.strategy.params import StrategyParams
 from nexus.strategy.predict_loop import PredictLoop
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
@@ -690,6 +691,47 @@ class TestPredictLoopTick:
         loop.tick_once(_binding())
 
         assert runner.dispatch_signal.call_count == 0
+
+    def test_dispatch_passes_the_strategys_params(self, tmp_path: Path) -> None:
+
+        '''
+        `on_signal` receives the bound strategy's params from the mapping.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(tmp_path, now)
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        params = StrategyParams(raw={'trade_contract': {'rule_version': 1}})
+        loop = PredictLoop(
+            runner=runner,
+            signal_bindings=[_binding()],
+            context_provider=_context_provider,
+            conduit_dir=conduit_dir,
+            arrow_dir=arrow_dir,
+            clock=_fixed_clock(now),
+            strategy_params={'strat_a': params},
+        )
+
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_args[0][2] is params
+
+    def test_dispatch_passes_empty_params_without_a_mapping(self, tmp_path: Path) -> None:
+
+        '''
+        `on_signal` receives empty params when no mapping is given.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(tmp_path, now)
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+
+        loop.tick_once(_binding())
+
+        assert dict(runner.dispatch_signal.call_args[0][2].raw) == {}
 
     def test_prediction_one_maps_to_enter_preds(self, tmp_path: Path) -> None:
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)

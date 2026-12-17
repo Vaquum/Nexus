@@ -17,6 +17,7 @@ from nexus.infrastructure.praxis_connector.trade_outcome import TradeOutcome
 from nexus.infrastructure.praxis_connector.trade_outcome_type import TradeOutcomeType
 from nexus.strategy.action import Action, ActionType
 from nexus.strategy.context import StrategyContext
+from nexus.strategy.params import StrategyParams
 from nexus.core.domain.enums import OperationalMode
 
 
@@ -92,6 +93,47 @@ class TestTickOnce:
         call_args = runner.dispatch_outcome.call_args
         assert call_args.args[0] == 'strat_a'
         assert call_args.args[1] is outcome
+
+    def test_tick_once_passes_the_strategys_params(self) -> None:
+
+        '''
+        `on_outcome` receives the owning strategy's params from the mapping.
+        '''
+
+        runner = _runner_stub()
+        params = StrategyParams(raw={'trade_contract': {'rule_version': 1}})
+        loop = OutcomeLoop(
+            runner=runner,
+            praxis_inbound=_inbound_with(_ack_outcome('cmd_signed')),
+            state=_state(),
+            context_provider=_context,
+            resolve_strategy_id=lambda _o: 'strat_a',
+            strategy_params={'strat_a': params},
+        )
+
+        loop.tick_once()
+
+        assert runner.dispatch_outcome.call_args.args[2] is params
+
+    def test_tick_once_passes_empty_params_to_an_unmapped_strategy(self) -> None:
+
+        '''
+        `on_outcome` receives empty params when the strategy is absent from the mapping.
+        '''
+
+        runner = _runner_stub()
+        loop = OutcomeLoop(
+            runner=runner,
+            praxis_inbound=_inbound_with(_ack_outcome('cmd_binary')),
+            state=_state(),
+            context_provider=_context,
+            resolve_strategy_id=lambda _o: 'strat_b',
+            strategy_params={'strat_a': StrategyParams(raw={'trade_contract': {}})},
+        )
+
+        loop.tick_once()
+
+        assert dict(runner.dispatch_outcome.call_args.args[2].raw) == {}
 
     def test_tick_once_skips_when_strategy_id_unresolved(self) -> None:
         inbound = _inbound_with(_ack_outcome('cmd_orphan'))

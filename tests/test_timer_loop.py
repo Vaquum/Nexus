@@ -13,6 +13,7 @@ from nexus.core.domain.order_types import ExecutionMode, OrderType
 from nexus.infrastructure.manifest import TimerSpec
 from nexus.strategy.action import Action, ActionType
 from nexus.strategy.context import StrategyContext
+from nexus.strategy.params import StrategyParams
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.timer_loop import TimerLoop
 
@@ -72,6 +73,37 @@ class TestTimerLoop:
         call_args = runner.dispatch_timer.call_args
         assert call_args[0][0] == 'strat_a'
         assert call_args[0][1] == 'check'
+
+    def test_dispatches_each_strategys_params(self) -> None:
+
+        '''
+        `on_timer` receives the strategy's own params, and empty params when it has none.
+        '''
+
+        runner = MagicMock(spec=StrategyRunner)
+        received: dict[str, dict[str, Any]] = {}
+        both = threading.Event()
+
+        def track_dispatch(strategy_id: str, _timer_id: str, params: StrategyParams, _context: Any) -> list:
+            received[strategy_id] = dict(params.raw)
+            if len(received) == 2:
+                both.set()
+            return []
+
+        runner.dispatch_timer.side_effect = track_dispatch
+        spec = (TimerSpec(timer_id='check', interval_seconds=1),)
+        loop = TimerLoop(
+            runner=runner,
+            strategy_timers={'signed': spec, 'binary': spec},
+            context_provider=_mock_context_provider,
+            strategy_params={'signed': StrategyParams(raw={'trade_contract': {'rule_version': 1}})},
+        )
+
+        loop.start()
+        both.wait(timeout=3)
+        loop.stop()
+
+        assert received == {'signed': {'trade_contract': {'rule_version': 1}}, 'binary': {}}
 
     def test_multiple_timers_for_strategy(self) -> None:
         '''Multiple timers for one strategy all fire.'''
