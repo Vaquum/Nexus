@@ -26,7 +26,7 @@ from nexus.strategy.params import StrategyParams
 from nexus.strategy.predict_loop import PredictLoop
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
-from nexus.strategy.trade_contract import contract_digest
+from nexus.strategy.trade_contract import contract_digest, load_trade_contract
 
 _SERIES = 'time_15m'
 _TS = 1_700_000_000_000_000_000
@@ -446,6 +446,142 @@ class TestTargetExposureIntake:
         loop.tick_once(_binding())
 
         assert runner.dispatch_signal.call_args[0][1].get('_prediction_mode') == 'binary'
+
+
+def _published_signed_series(
+    tmp_path: Path,
+    now: datetime,
+    prediction: float,
+) -> tuple[Path, Path, dict[str, StrategyParams]]:
+
+    '''
+    Publish a cash_spot target_exposure series with its contract and bind it as startup does.
+
+    Args:
+        tmp_path (Path): Directory holding the conduit and arrow mounts
+        now (datetime): Serving manifest generation time
+        prediction (float): Target exposure of the single usable row
+
+    Returns:
+        tuple[Path, Path, dict[str, StrategyParams]]: Conduit mount, arrow mount and strategy params
+    '''
+
+    conduit_dir, arrow_dir, _ = _signed_fixture(tmp_path, now, prediction)
+    (conduit_dir / _SERIES / 'trade_contract.json').write_text(json.dumps(_CONTRACT))
+    contract = load_trade_contract(conduit_dir, _SERIES, _DIGEST)
+    return conduit_dir, arrow_dir, {'strat_a': StrategyParams(raw={'trade_contract': contract})}
+
+
+class TestSignedSeriesEndToEnd:
+
+    def test_fractional_target_reaches_on_signal_with_its_contract(self, tmp_path: Path) -> None:
+
+        '''
+        A published fractional target reaches `on_signal` as a float, with the bound contract in params.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir, params = _published_signed_series(tmp_path, now, 0.35)
+        strategy, runner = _strategy_runner()
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
+
+        loop.tick_once(_binding())
+
+        signal, received, _ = strategy.on_signal.call_args[0]
+        assert signal.get('_preds') == 0.35
+        assert signal.get('_prediction_mode') == 'target_exposure'
+        assert dict(received.raw) == {'trade_contract': _CONTRACT}
+
+    def test_negative_cash_spot_target_never_reaches_on_signal(self, tmp_path: Path) -> None:
+
+        '''
+        A negative target on a cash_spot contract is not passed to the strategy.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir, params = _published_signed_series(tmp_path, now, -0.4)
+        strategy, runner = _strategy_runner()
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
+
+        loop.tick_once(_binding())
+
+        assert strategy.on_signal.call_count == 0
+
+    def test_changed_served_digest_stops_dispatch(self, tmp_path: Path) -> None:
+
+        '''
+        Once Furnace serves the series under another contract, a new row is not passed to the strategy.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir, params = _published_signed_series(tmp_path, now, 0.35)
+        strategy, runner = _strategy_runner()
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
+
+        loop.tick_once(_binding())
+        _write_manifest(
+            conduit_dir,
+            now,
+            entry_fields={'prediction_mode': 'target_exposure', 'trade_contract_digest': 'f' * 64},
+        )
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[{'ts': _TS + 1, 'prediction': 0.5, 'probability': None, 'reason_code': 0}],
+            prediction_dtype=pl.Float64,
+        )
+        _write_arrow_frame(arrow_dir, rows=[{'ts': _TS + 1, 'close': _CLOSE}])
+        loop.tick_once(_binding())
+
+        assert strategy.on_signal.call_count == 1
+        assert strategy.on_signal.call_args[0][0].get('_preds') == 0.35
+
+    def test_scheduler_passes_fractional_target_once(self, tmp_path: Path) -> None:
+
+        '''
+        On the scheduled path a fractional target reaches `on_signal` exactly once, with its contract.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir, params = _published_signed_series(tmp_path, now, 0.35)
+        strategy, runner = _strategy_runner()
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
+        polled = _count_polls(loop, _POLL_COUNT)
+
+        loop.start()
+        try:
+            assert polled.wait(timeout=_WAIT_SECONDS)
+        finally:
+            loop.stop()
+
+        signal, received, _ = strategy.on_signal.call_args[0]
+        assert strategy.on_signal.call_count == 1
+        assert signal.get('_preds') == 0.35
+        assert dict(received.raw) == {'trade_contract': _CONTRACT}
+
+    def test_scheduler_skips_a_series_served_under_another_contract(self, tmp_path: Path) -> None:
+
+        '''
+        On the scheduled path a strategy never acts on its series while another contract is served.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir, params = _published_signed_series(tmp_path, now, 0.35)
+        _write_manifest(
+            conduit_dir,
+            now,
+            entry_fields={'prediction_mode': 'target_exposure', 'trade_contract_digest': 'f' * 64},
+        )
+        strategy, runner = _strategy_runner()
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
+        polled = _count_polls(loop, _POLL_COUNT)
+
+        loop.start()
+        try:
+            assert polled.wait(timeout=_WAIT_SECONDS)
+        finally:
+            loop.stop()
+
+        assert strategy.on_signal.call_count == 0
 
 
 class TestPredictLoopTick:
