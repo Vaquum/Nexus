@@ -6,7 +6,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -93,6 +93,9 @@ class ShutdownSequencer:
             guarded here — snapshot locking is owned by `StateStore`
             when it is built with a `StateSnapshotLocks` bundle (see
             `_final_checkpoint`).
+        strategy_params: Params each strategy's callbacks receive, by
+            strategy_id, as built by `StartupSequencer.strategy_params`.
+            A strategy absent from the mapping receives empty params.
     '''
 
     def __init__(
@@ -114,6 +117,7 @@ class ShutdownSequencer:
         non_pending_outcome_handler: Callable[[TradeOutcome], None] | None = None,
         positions_lock: threading.Lock | None = None,
         mode_controller: ModeController | None = None,
+        strategy_params: Mapping[str, StrategyParams] | None = None,
     ) -> None:
         if not isinstance(runner, StrategyRunner):
             msg = 'runner must be a StrategyRunner instance'
@@ -171,6 +175,7 @@ class ShutdownSequencer:
         self._non_pending_outcome_handler = non_pending_outcome_handler
         self._positions_lock = positions_lock
         self._mode_controller = mode_controller
+        self._strategy_params = dict(strategy_params or {})
 
     def shutdown(self) -> None:
         '''Execute the full shutdown sequence.'''
@@ -315,7 +320,7 @@ class ShutdownSequencer:
             capital_available = max(gross_budget - deployed, _ZERO)
             mode = self._state.mode.mode
 
-            params = StrategyParams(raw={})
+            params = self._strategy_params.get(strategy_id, StrategyParams(raw={}))
             context = StrategyContext(
                 positions=positions,
                 capital_available=capital_available,

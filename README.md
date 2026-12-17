@@ -117,6 +117,8 @@ class Strategy(Strategy):
 
 `signal.get('_probs')` carries the producer's probability for the prediction. It is `None` when the producer published no probability, as a majority-vote cohort does, or published a NaN.
 
+`signal.get('_prediction_mode')` names the series' mode, `binary` or `target_exposure`. On a binary series `_preds` is exactly 0 or 1. On a `target_exposure` series it is the target exposure as a float in [-1, 1], never negative when the contract trades `cash_spot`. A strategy on such a series declares its Limen trade contract in the manifest as `trade_contract_digest`. Nexus then starts the strategy only when the series is served under that contract, passes the contract to every callback as a read-only `params.get('trade_contract')`, and skips the series' ticks while another contract is served.
+
 5. Validate the manifest and configure the instance identity:
 
 ```python

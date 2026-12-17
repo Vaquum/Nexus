@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -108,6 +108,9 @@ class OutcomeLoop:
             Exceptions are caught and logged; the strategy callback
             still fires so the strategy stays in lockstep with the
             outcome stream even if capital reconciliation degrades.
+        strategy_params: Params each strategy's callbacks receive, by
+            strategy_id, as built by `StartupSequencer.strategy_params`.
+            A strategy absent from the mapping receives empty params.
     '''
 
     def __init__(
@@ -119,6 +122,7 @@ class OutcomeLoop:
         resolve_strategy_id: StrategyIdResolver,
         action_submit: ActionSubmitter | None = None,
         process_outcome: OutcomeProcessorCallback | None = None,
+        strategy_params: Mapping[str, StrategyParams] | None = None,
     ) -> None:
         self._runner = runner
         self._praxis_inbound = praxis_inbound
@@ -127,6 +131,7 @@ class OutcomeLoop:
         self._resolve_strategy_id = resolve_strategy_id
         self._action_submit = action_submit
         self._process_outcome = process_outcome
+        self._strategy_params = dict(strategy_params or {})
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -420,7 +425,7 @@ class OutcomeLoop:
             actions = self._runner.dispatch_outcome(
                 strategy_id,
                 outcome,
-                StrategyParams(raw={}),
+                self._strategy_params.get(strategy_id, StrategyParams(raw={})),
                 context,
             )
         except Exception:  # noqa: BLE001 - dispatch failure must not kill the loop

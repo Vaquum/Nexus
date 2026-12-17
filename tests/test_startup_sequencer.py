@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +20,7 @@ from nexus.startup import StartupError, StartupSequencer
 from nexus.startup.sequencer import SignalBinding
 from nexus.strategy.action import Action, ActionType
 from nexus.strategy.runner import StrategyRunner
+from nexus.strategy.trade_contract import contract_digest
 
 
 def _make_mock_state_store() -> MagicMock:
@@ -36,6 +38,9 @@ def _sensors_yaml(_tmp_path: Path) -> str:
 
 _PLACEHOLDER_MANIFEST = Path('/placeholder/manifest.yaml')
 _PLACEHOLDER_STRATEGIES = Path('/placeholder/strategies')
+_PLACEHOLDER_CONDUIT = Path('/placeholder/conduit')
+_CONTRACT = {'rule_version': 1, 'policy': {'product': {'kind': 'cash_spot'}}}
+_DIGEST = contract_digest(_CONTRACT)
 
 
 def _attach_stub_manifest(
@@ -61,12 +66,14 @@ def _make_sequencer(
     manifest_path: Path | None = None,
     strategies_base_path: Path | None = None,
     strategy_state_path: Path | None = None,
+    conduit_dir: Path | None = None,
 ) -> StartupSequencer:
     sequencer = StartupSequencer(
         state_store=state_store or _make_mock_state_store(),
         manifest_path=manifest_path or _PLACEHOLDER_MANIFEST,
         strategies_base_path=strategies_base_path or _PLACEHOLDER_STRATEGIES,
         strategy_state_path=strategy_state_path,
+        conduit_dir=conduit_dir or _PLACEHOLDER_CONDUIT,
     )
     return sequencer
 
@@ -1072,6 +1079,7 @@ class TestStartupDispatch:
             strategies_base_path=tmp_path,
         )
         sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
         sequencer._instantiate_strategies()
         sequencer._determine_mode()
         sequencer._runner.dispatch_startup = MagicMock()
@@ -1118,6 +1126,7 @@ class TestStartupDispatch:
             strategies_base_path=tmp_path,
         )
         sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
         sequencer._instantiate_strategies()
 
         with pytest.raises(StartupError, match='dispatch_startup') as exc_info:
@@ -1144,6 +1153,7 @@ class TestStartupDispatch:
             strategies_base_path=tmp_path,
         )
         sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
         sequencer._instantiate_strategies()
         sequencer._determine_mode()
         sequencer._runner.dispatch_startup = MagicMock(side_effect=RuntimeError('callback failed'))
@@ -1182,6 +1192,204 @@ class Strategy(Strategy):
     def on_shutdown(self, params: StrategyParams, context: StrategyContext) -> list[Action]:
         return []
 '''
+
+
+def _write_declaring_manifest(tmp_path: Path, digest: str = _DIGEST) -> Path:
+    (tmp_path / 'strat.py').write_text(VALID_STRATEGY)
+    manifest_path = tmp_path / 'manifest.yaml'
+    manifest_path.write_text(
+        'account_id: test_acct\n'
+        'allocated_capital: 10000\n'
+        'capital_pool: 10000\n'
+        'strategies:\n'
+        '  - id: signed_strat\n'
+        '    file: strat.py\n'
+        f'{_sensors_yaml(tmp_path)}'
+        '    capital_pct: 50\n'
+        f"    trade_contract_digest: '{digest}'\n"
+        '  - id: binary_strat\n'
+        '    file: strat.py\n'
+        f'{_sensors_yaml(tmp_path)}'
+        '    capital_pct: 50\n'
+    )
+    return manifest_path
+
+
+def _publish_contract(conduit_dir: Path, contract: dict[str, object], served_digest: str) -> None:
+    conduit_dir.mkdir()
+    entry = {'path': 'time_15m/latest.arrow', 'prediction_mode': 'target_exposure', 'trade_contract_digest': served_digest}
+    manifest = {'version': 1, 'generated_at': '2026-01-01T00:00:00+00:00', 'series': {'time_15m': entry}}
+    (conduit_dir / 'serving_manifest.json').write_text(json.dumps(manifest))
+    (conduit_dir / 'time_15m').mkdir()
+    (conduit_dir / 'time_15m' / 'trade_contract.json').write_text(json.dumps(contract))
+
+
+class TestTradeContractBinding:
+
+    def test_declaring_strategy_receives_its_contract(self, tmp_path: Path) -> None:
+
+        '''
+        A strategy declaring the served digest gets the published contract; the other gets empty params.
+        '''
+
+        conduit_dir = tmp_path / 'conduit'
+        _publish_contract(conduit_dir, _CONTRACT, _DIGEST)
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=conduit_dir,
+        )
+        sequencer._load_manifest()
+
+        sequencer._bind_trade_contracts()
+
+        params = sequencer.strategy_params
+        assert dict(params['signed_strat'].raw) == {'trade_contract': _CONTRACT}
+        assert dict(params['binary_strat'].raw) == {}
+
+    def test_bindings_carry_the_declared_contract(self, tmp_path: Path) -> None:
+
+        '''
+        The declaring strategy's binding names its digest and product kind; the other names neither.
+        '''
+
+        conduit_dir = tmp_path / 'conduit'
+        _publish_contract(conduit_dir, _CONTRACT, _DIGEST)
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=conduit_dir,
+        )
+        sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
+
+        sequencer._build_signal_bindings()
+
+        bindings = {b.strategy_id: (b.trade_contract_digest, b.product_kind) for b in sequencer.signal_bindings}
+        assert bindings == {'signed_strat': (_DIGEST, 'cash_spot'), 'binary_strat': (None, None)}
+
+    def test_callback_cannot_change_the_bound_contract(self, tmp_path: Path) -> None:
+
+        '''
+        The contract in params refuses changes at every depth, so the binding keeps the validated one.
+        '''
+
+        conduit_dir = tmp_path / 'conduit'
+        _publish_contract(conduit_dir, _CONTRACT, _DIGEST)
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=conduit_dir,
+        )
+        sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
+        contract = sequencer.strategy_params['signed_strat'].get('trade_contract')
+
+        with pytest.raises(TypeError):
+            contract['policy']['product']['kind'] = 'linear_perpetual'
+
+        sequencer._build_signal_bindings()
+        assert sequencer.signal_bindings[0].product_kind == 'cash_spot'
+
+    def test_on_startup_receives_the_contract(self, tmp_path: Path) -> None:
+
+        '''
+        `on_startup` of a declaring strategy is passed its contract in params.
+        '''
+
+        conduit_dir = tmp_path / 'conduit'
+        _publish_contract(conduit_dir, _CONTRACT, _DIGEST)
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=conduit_dir,
+        )
+        sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
+        sequencer._instantiate_strategies()
+        sequencer._determine_mode()
+        sequencer._runner.dispatch_startup = MagicMock(return_value=[])
+
+        sequencer._dispatch_startup()
+
+        received = {call[0][0]: dict(call[0][1].raw) for call in sequencer._runner.dispatch_startup.call_args_list}
+        assert received == {'signed_strat': {'trade_contract': _CONTRACT}, 'binary_strat': {}}
+
+    @pytest.mark.parametrize(
+        ('contract', 'served_digest'),
+        [
+            (_CONTRACT, 'f' * 64),
+            ({**_CONTRACT, 'rule_version': 2}, _DIGEST),
+        ],
+    )
+    def test_start_refuses_a_mismatched_contract_before_recovery(
+        self,
+        tmp_path: Path,
+        contract: dict[str, object],
+        served_digest: str,
+    ) -> None:
+
+        '''
+        `start` stops at contract binding, before state recovery, when the served or published digest differs.
+        '''
+
+        conduit_dir = tmp_path / 'conduit'
+        _publish_contract(conduit_dir, contract, served_digest)
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=conduit_dir,
+        )
+
+        with pytest.raises(StartupError, match='bind_trade_contracts') as exc_info:
+            sequencer.start()
+
+        assert 'signed_strat' in exc_info.value.reason
+        assert sequencer.instance_state is None
+
+    def test_start_refuses_when_the_conduit_is_empty(self, tmp_path: Path) -> None:
+
+        '''
+        A declaring strategy cannot start before Furnace has published its series.
+        '''
+
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=tmp_path / 'conduit',
+        )
+
+        with pytest.raises(StartupError, match='bind_trade_contracts'):
+            sequencer.start()
+
+    def test_undeclared_strategies_do_not_read_the_conduit(self, tmp_path: Path) -> None:
+
+        '''
+        Without any declared digest, binding succeeds with no conduit present.
+        '''
+
+        (tmp_path / 'strat.py').write_text(VALID_STRATEGY)
+        manifest_path = tmp_path / 'manifest.yaml'
+        manifest_path.write_text(
+            'account_id: test_acct\n'
+            'allocated_capital: 10000\n'
+            'capital_pool: 10000\n'
+            'strategies:\n'
+            '  - id: binary_strat\n'
+            '    file: strat.py\n'
+            f'{_sensors_yaml(tmp_path)}'
+            '    capital_pct: 50\n'
+        )
+        sequencer = _make_sequencer(
+            manifest_path=manifest_path,
+            strategies_base_path=tmp_path,
+            conduit_dir=tmp_path / 'missing',
+        )
+        sequencer._load_manifest()
+
+        sequencer._bind_trade_contracts()
+
+        assert dict(sequencer.strategy_params['binary_strat'].raw) == {}
 
 
 class TestManifestLoading:
@@ -1515,6 +1723,7 @@ class TestPendingStartupActions:
             strategies_base_path=tmp_path,
         )
         sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
         sequencer._instantiate_strategies()
         sequencer._determine_mode()
 
@@ -1551,6 +1760,7 @@ class TestPendingStartupActions:
             action_submit=submitter,
         )
         sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
         sequencer._instantiate_strategies()
         sequencer._determine_mode()
 

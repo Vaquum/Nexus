@@ -946,3 +946,28 @@
 
 - Update [`README.md`](README.md) to state that `_probs` is `None` when the producer published no probability
 - Update [`docs/TechnicalDebt.md`](docs/TechnicalDebt.md) with TD-099 to TD-105 from the pre-PR review of the null prediction row fix; TD-099 is recorded as resolved
+
+## v0.77.0 on 17th of December, 2026
+
+- **NOTE**: `PredictLoop`, `TimerLoop`, `OutcomeLoop` and `ShutdownSequencer` pass a strategy its contract only when the launcher hands them `StartupSequencer.strategy_params`; until Praxis does, every callback receives empty params as before, while `PredictLoop` still enforces the declared contract from the strategy's `SignalBinding`
+
+### Add
+
+- Add `_prediction_mode` to every signal the [prediction loop](nexus/strategy/predict_loop.py) dispatches, read from the serving manifest entry's `prediction_mode` and `binary` when the entry names none
+- Add `conduit_dir` to [`StartupSequencer`](nexus/startup/sequencer.py), which refuses to start a strategy declaring `trade_contract_digest` unless its series' serving manifest entry names that digest and the published `trade_contract.json` hashes to it
+- Add `strategy_params` to `PredictLoop`, `TimerLoop`, `OutcomeLoop` and `ShutdownSequencer`, so every callback receives the strategy's own params, `trade_contract` included
+- Add `target_exposure` intake to the [prediction loop](nexus/strategy/predict_loop.py): a finite target in [-1, 1] reaches `_preds` as a float, and a negative target on a `cash_spot` contract is skipped
+- Add [`trade_contract.py`](nexus/strategy/trade_contract.py) with `contract_digest`, computed as Limen computes it, `contract_product_kind`, `frozen_contract` and `load_trade_contract`; callbacks receive the contract read-only at every depth
+- Add `trade_contract_digest` and `product_kind` to [`SignalBinding`](nexus/startup/sequencer.py), set by `StartupSequencer` from the validated contract, from which the prediction loop enforces the declared contract
+- Add `trade_contract_digest` to [`StrategySpec`](nexus/infrastructure/manifest.py), validated as 64 lowercase hex characters
+- Add tests driving a published signed series through `tick_once` and the scheduler
+
+### Fix
+
+- Fix the [prediction loop](nexus/strategy/predict_loop.py) dispatching a fractional binary prediction such as 0.7 or -0.4 as 0; it is now logged as `non-binary prediction, skipping tick`
+- Fix the [prediction loop](nexus/strategy/predict_loop.py) dispatching a strategy's ticks while its series is served under a trade contract other than the one it declares; they are skipped until the declared contract is served again
+- Fix the [prediction loop](nexus/strategy/predict_loop.py) repeating a skip warning on every 0.25 s poll of the same bar; each skip reason is warned once per bar
+
+### Update
+
+- Update [`README.md`](README.md) to describe `_prediction_mode`, a signed `_preds` and the declared trade contract

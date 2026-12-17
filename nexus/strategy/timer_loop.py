@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from nexus.infrastructure.manifest import TimerSpec
 from nexus.strategy.action import Action
@@ -39,6 +39,9 @@ class TimerLoop:
             after each dispatch_timer. When None, returned actions are
             discarded (back-compat for tests that do not exercise the
             submission path).
+        strategy_params: Params each strategy's callbacks receive, by
+            strategy_id, as built by `StartupSequencer.strategy_params`.
+            A strategy absent from the mapping receives empty params.
     '''
 
     def __init__(
@@ -47,9 +50,11 @@ class TimerLoop:
         strategy_timers: dict[str, tuple[TimerSpec, ...]],
         context_provider: Callable[[str], StrategyContext],
         action_submit: ActionSubmitter | None = None,
+        strategy_params: Mapping[str, StrategyParams] | None = None,
     ) -> None:
         self._runner = runner
         self._strategy_timers = dict(strategy_timers)
+        self._strategy_params = dict(strategy_params or {})
         self._context_provider = context_provider
         self._action_submit = action_submit
         self._active_timers: dict[str, threading.Timer] = {}
@@ -117,7 +122,7 @@ class TimerLoop:
             actions = self._runner.dispatch_timer(
                 strategy_id,
                 spec.timer_id,
-                StrategyParams(raw={}),
+                self._strategy_params.get(strategy_id, StrategyParams(raw={})),
                 context,
             )
 

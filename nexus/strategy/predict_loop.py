@@ -62,6 +62,11 @@ _SCHEDULER_POLL_SECONDS = 0.25
 _MANIFEST_NAME = 'serving_manifest.json'
 _LATEST_ARROW = 'latest.arrow'
 _USABLE_REASON_CODE = 0
+_BINARY = 'binary'
+_TARGET_EXPOSURE = 'target_exposure'
+_PREDICTION_MODES = (_BINARY, _TARGET_EXPOSURE)
+_CASH_SPOT = 'cash_spot'
+_MAX_ABS_TARGET = 1.0
 _MAX_MANIFEST_AGE_SECONDS = 120.0
 
 _DEFAULT_CONDUIT_DIR = Path('/opt/conduit')
@@ -190,6 +195,9 @@ class PredictLoop:
             per-series prediction Arrow frames.
         arrow_dir: Read-only mount holding per-series OHLCV Arrow frames.
         clock: Callable returning the current UTC time, for tests.
+        strategy_params: Params each strategy's callbacks receive, by
+            strategy_id, as built by `StartupSequencer.strategy_params`.
+            A strategy absent from the mapping receives empty params.
     '''
 
     def __init__(
@@ -201,6 +209,7 @@ class PredictLoop:
         conduit_dir: Path = _DEFAULT_CONDUIT_DIR,
         arrow_dir: Path = _DEFAULT_ARROW_DIR,
         clock: Callable[[], datetime] = _utc_now,
+        strategy_params: Mapping[str, StrategyParams] | None = None,
     ) -> None:
         self._runner = runner
         self._signal_bindings = list(signal_bindings)
@@ -209,6 +218,7 @@ class PredictLoop:
         self._conduit_dir = conduit_dir
         self._arrow_dir = arrow_dir
         self._clock = clock
+        self._strategy_params = dict(strategy_params or {})
         self._running = False
         self._lock = threading.Lock()
         self._scheduler_thread: threading.Thread | None = None
@@ -216,6 +226,7 @@ class PredictLoop:
         self._next_due: dict[str, float] = {}
         self._last_ts: dict[tuple[str, str], int] = {}
         self._last_cohort: dict[tuple[str, str], str] = {}
+        self._last_skip: dict[tuple[str, str], tuple[int, set[str]]] = {}
 
     @property
     def running(self) -> bool:
@@ -338,7 +349,7 @@ class PredictLoop:
         actions = self._runner.dispatch_signal(
             binding.strategy_id,
             signal,
-            StrategyParams(raw={}),
+            self._strategy_params.get(binding.strategy_id, StrategyParams(raw={})),
             context,
         )
 
@@ -405,12 +416,21 @@ class PredictLoop:
             self._last_ts[key] = ts
             return None
 
-        prediction = int(row['prediction'])
-        if prediction not in (0, 1):
-            _log.warning(
-                'non-binary prediction, skipping tick',
-                extra={'series': series, 'ts': ts, 'prediction': prediction},
+        mode = entry.get('prediction_mode', _BINARY)
+        if mode not in _PREDICTION_MODES:
+            self._warn_skip(
+                key,
+                ts,
+                'unknown prediction mode, skipping tick',
+                {'series': series, 'ts': ts, 'prediction_mode': str(mode)},
             )
+            return None
+
+        if not self._serves_declared_contract(binding, entry, mode, ts):
+            return None
+
+        prediction = self._accepted_prediction(binding, mode, row['prediction'], ts)
+        if prediction is None:
             return None
 
         self._log_cohort(key, series, entry)
@@ -432,6 +452,7 @@ class PredictLoop:
             predictor_fn_id=f'{binding.strategy_id}:{series}',
             values={
                 '_preds': prediction,
+                '_prediction_mode': mode,
                 '_probs': probs,
                 'close': float(close),
             },
@@ -439,6 +460,105 @@ class PredictLoop:
         )
 
         return signal, ts
+
+    def _serves_declared_contract(
+        self,
+        binding: SignalBinding,
+        entry: dict[str, Any],
+        mode: str,
+        ts: int,
+    ) -> bool:
+        '''Check that the series is served under the strategy's declared contract.
+
+        A strategy that declares a trade contract acts only while the
+        manifest entry names that contract's digest. A strategy that
+        declares none acts only on a binary series.
+        '''
+
+        declared = binding.trade_contract_digest
+        served = entry.get('trade_contract_digest')
+
+        if declared is None and mode == _BINARY:
+            return True
+
+        if declared is not None and served == declared:
+            return True
+
+        self._warn_skip(
+            (binding.strategy_id, binding.series),
+            ts,
+            'series not served under the declared trade contract, skipping tick',
+            {
+                'strategy_id': binding.strategy_id,
+                'series': binding.series,
+                'ts': ts,
+                'prediction_mode': mode,
+                'declared_digest': declared,
+                'served_digest': str(served) if served is not None else None,
+            },
+        )
+        return False
+
+    def _accepted_prediction(
+        self,
+        binding: SignalBinding,
+        mode: str,
+        value: int | float,
+        ts: int,
+    ) -> int | float | None:
+        '''Return the prediction to dispatch under the series' mode, or None.
+
+        A binary series accepts exactly 0 or 1 and dispatches it as an
+        int. A `target_exposure` series accepts a finite target in
+        [-1, 1], and no negative target when the strategy's contract
+        trades `cash_spot`, the bounds Limen's engine enforces; it
+        dispatches the target as a float. Any other value is logged and
+        skipped.
+        '''
+
+        if mode == _BINARY:
+            if value in (0, 1):
+                return int(value)
+            message = 'non-binary prediction, skipping tick'
+        else:
+            target = float(value)
+            short = target < 0 and binding.product_kind == _CASH_SPOT
+            if math.isfinite(target) and abs(target) <= _MAX_ABS_TARGET and not short:
+                return target
+            message = 'target exposure out of bounds, skipping tick'
+
+        self._warn_skip(
+            (binding.strategy_id, binding.series),
+            ts,
+            message,
+            {'series': binding.series, 'ts': ts, 'prediction': value},
+        )
+        return None
+
+    def _warn_skip(
+        self,
+        key: tuple[str, str],
+        ts: int,
+        message: str,
+        extra: dict[str, Any],
+    ) -> None:
+        '''Log a skipped tick once for each binding, bar and reason.
+
+        A skip leaves the bar's ts unrecorded, so the scheduler polls the
+        same bar again until it is usable; the warning is logged on the
+        first poll only.
+        '''
+
+        logged_ts, reasons = self._last_skip.get(key, (ts, set()))
+        if logged_ts != ts:
+            reasons = set()
+
+        if message in reasons:
+            return
+
+        reasons.add(message)
+        self._last_skip[key] = (ts, reasons)
+        _log.warning(message, extra=extra)
 
     def _read_manifest(self) -> dict[str, Any] | None:
         '''Read and parse the Conduit serving manifest, or None on miss.'''
