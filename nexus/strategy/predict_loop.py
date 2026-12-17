@@ -405,13 +405,14 @@ class PredictLoop:
             self._last_ts[key] = ts
             return None
 
-        prediction = int(row['prediction'])
-        if prediction not in (0, 1):
+        if row['prediction'] not in (0, 1):
             _log.warning(
                 'non-binary prediction, skipping tick',
-                extra={'series': series, 'ts': ts, 'prediction': prediction},
+                extra={'series': series, 'ts': ts, 'prediction': row['prediction']},
             )
             return None
+
+        prediction = int(row['prediction'])
 
         self._log_cohort(key, series, entry)
 

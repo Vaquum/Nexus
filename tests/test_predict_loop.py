@@ -79,6 +79,7 @@ def _write_conduit_frame(
     *,
     series: str = _SERIES,
     rows: list[dict[str, Any]] | None = None,
+    prediction_dtype: type[pl.DataType] = pl.Int8,
 ) -> None:
     if rows is None:
         rows = [
@@ -94,7 +95,7 @@ def _write_conduit_frame(
         rows,
         schema={
             'ts': pl.Int64,
-            'prediction': pl.Int8,
+            'prediction': prediction_dtype,
             'probability': pl.Float64,
             'reason_code': pl.Int8,
         },
@@ -334,6 +335,75 @@ class TestPredictLoopTick:
         loop.tick_once(_binding())
 
         assert runner.dispatch_signal.call_count == 0
+
+    @pytest.mark.parametrize('prediction', [0.7, -0.4, float('nan')])
+    def test_fractional_float_prediction_skips_dispatch(
+        self,
+        tmp_path: Path,
+        prediction: float,
+    ) -> None:
+
+        '''
+        A float prediction on a binary series that is not exactly 0 or 1 is skipped rather than truncated to an int.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir = tmp_path / 'conduit'
+        arrow_dir = tmp_path / 'arrow'
+        conduit_dir.mkdir()
+        arrow_dir.mkdir()
+        _write_manifest(conduit_dir, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': prediction, 'probability': 0.85, 'reason_code': 0},
+            ],
+            prediction_dtype=pl.Float64,
+        )
+        _write_arrow_frame(arrow_dir)
+
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_count == 0
+
+    @pytest.mark.parametrize('prediction', [0.0, 1.0])
+    def test_whole_float_prediction_dispatches_as_int(
+        self,
+        tmp_path: Path,
+        prediction: float,
+    ) -> None:
+
+        '''
+        A float prediction of exactly 0 or 1 on a binary series is dispatched as the int 0 or 1.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir = tmp_path / 'conduit'
+        arrow_dir = tmp_path / 'arrow'
+        conduit_dir.mkdir()
+        arrow_dir.mkdir()
+        _write_manifest(conduit_dir, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': prediction, 'probability': 0.85, 'reason_code': 0},
+            ],
+            prediction_dtype=pl.Float64,
+        )
+        _write_arrow_frame(arrow_dir)
+
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+
+        loop.tick_once(_binding())
+
+        preds = runner.dispatch_signal.call_args[0][1].get('_preds')
+        assert preds == int(prediction)
+        assert type(preds) is int
 
     def test_null_probability_dispatches_with_none_probs(self, tmp_path: Path) -> None:
 
