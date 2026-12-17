@@ -237,6 +237,7 @@ class PredictLoop:
         self._next_due: dict[str, float] = {}
         self._last_ts: dict[tuple[str, str], int] = {}
         self._last_cohort: dict[tuple[str, str], str] = {}
+        self._last_skip: dict[tuple[str, str], tuple[str, int]] = {}
 
     @property
     def running(self) -> bool:
@@ -428,9 +429,11 @@ class PredictLoop:
 
         mode = entry.get('prediction_mode', _BINARY)
         if mode not in _PREDICTION_MODES:
-            _log.warning(
+            self._warn_skip(
+                key,
+                ts,
                 'unknown prediction mode, skipping tick',
-                extra={'series': series, 'ts': ts, 'prediction_mode': str(mode)},
+                {'series': series, 'ts': ts, 'prediction_mode': str(mode)},
             )
             return None
 
@@ -476,7 +479,7 @@ class PredictLoop:
         mode: str,
         ts: int,
     ) -> bool:
-        '''Whether the series is served under the strategy's declared contract.
+        '''Check that the series is served under the strategy's declared contract.
 
         A strategy that declares a trade contract acts only while the
         manifest entry names that contract's digest. A strategy that
@@ -492,9 +495,11 @@ class PredictLoop:
         if declared is not None and served == declared:
             return True
 
-        _log.warning(
+        self._warn_skip(
+            (binding.strategy_id, binding.series),
+            ts,
             'series not served under the declared trade contract, skipping tick',
-            extra={
+            {
                 'strategy_id': binding.strategy_id,
                 'series': binding.series,
                 'ts': ts,
@@ -509,7 +514,7 @@ class PredictLoop:
         self,
         binding: SignalBinding,
         mode: str,
-        value: float,
+        value: int | float,
         ts: int,
     ) -> int | float | None:
         '''Return the prediction to dispatch under the series' mode, or None.
@@ -533,11 +538,33 @@ class PredictLoop:
                 return target
             message = 'target exposure out of bounds, skipping tick'
 
-        _log.warning(
+        self._warn_skip(
+            (binding.strategy_id, binding.series),
+            ts,
             message,
-            extra={'series': binding.series, 'ts': ts, 'prediction': value},
+            {'series': binding.series, 'ts': ts, 'prediction': value},
         )
         return None
+
+    def _warn_skip(
+        self,
+        key: tuple[str, str],
+        ts: int,
+        message: str,
+        extra: dict[str, Any],
+    ) -> None:
+        '''Log a skipped tick once for each binding, bar and reason.
+
+        A skip leaves the bar's ts unrecorded, so the scheduler polls the
+        same bar again until it is usable; the warning is logged on the
+        first poll only.
+        '''
+
+        if self._last_skip.get(key) == (message, ts):
+            return
+
+        self._last_skip[key] = (message, ts)
+        _log.warning(message, extra=extra)
 
     def _read_manifest(self) -> dict[str, Any] | None:
         '''Read and parse the Conduit serving manifest, or None on miss.'''

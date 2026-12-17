@@ -289,7 +289,7 @@ class TestPredictionModeAndContract:
     ) -> None:
 
         '''
-        A declaring strategy is skipped and warned while its series is served under another contract or none.
+        A declaring strategy is skipped while its series is served under another contract or none, warned once per bar.
         '''
 
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -302,6 +302,7 @@ class TestPredictionModeAndContract:
         )
 
         with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            loop.tick_once(_binding())
             loop.tick_once(_binding())
 
         warned = [r for r in caplog.records if r.message == 'series not served under the declared trade contract, skipping tick']
@@ -385,7 +386,7 @@ class TestTargetExposureIntake:
     ) -> None:
 
         '''
-        A negative, oversized or NaN target on a cash_spot contract is skipped with a warning.
+        A negative, oversized or NaN target on a cash_spot contract is skipped with one warning per bar.
         '''
 
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -394,6 +395,7 @@ class TestTargetExposureIntake:
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
         with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            loop.tick_once(_binding())
             loop.tick_once(_binding())
 
         assert runner.dispatch_signal.call_count == 0
