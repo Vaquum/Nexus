@@ -49,6 +49,7 @@ from nexus.strategy.context import StrategyContext
 from nexus.strategy.params import StrategyParams
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
+from nexus.strategy.trade_contract import contract_digest
 
 __all__ = ['ActionSubmitter', 'PredictLoop']
 
@@ -62,6 +63,9 @@ _SCHEDULER_POLL_SECONDS = 0.25
 _MANIFEST_NAME = 'serving_manifest.json'
 _LATEST_ARROW = 'latest.arrow'
 _USABLE_REASON_CODE = 0
+_BINARY = 'binary'
+_TARGET_EXPOSURE = 'target_exposure'
+_PREDICTION_MODES = (_BINARY, _TARGET_EXPOSURE)
 _MAX_MANIFEST_AGE_SECONDS = 120.0
 
 _DEFAULT_CONDUIT_DIR = Path('/opt/conduit')
@@ -214,6 +218,11 @@ class PredictLoop:
         self._arrow_dir = arrow_dir
         self._clock = clock
         self._strategy_params = dict(strategy_params or {})
+        self._declared_digests = {
+            strategy_id: contract_digest(params.get('trade_contract'))
+            for strategy_id, params in self._strategy_params.items()
+            if params.get('trade_contract') is not None
+        }
         self._running = False
         self._lock = threading.Lock()
         self._scheduler_thread: threading.Thread | None = None
@@ -410,6 +419,17 @@ class PredictLoop:
             self._last_ts[key] = ts
             return None
 
+        mode = entry.get('prediction_mode', _BINARY)
+        if mode not in _PREDICTION_MODES:
+            _log.warning(
+                'unknown prediction mode, skipping tick',
+                extra={'series': series, 'ts': ts, 'prediction_mode': str(mode)},
+            )
+            return None
+
+        if not self._serves_declared_contract(binding, entry, mode, ts):
+            return None
+
         if row['prediction'] not in (0, 1):
             _log.warning(
                 'non-binary prediction, skipping tick',
@@ -445,6 +465,42 @@ class PredictLoop:
         )
 
         return signal, ts
+
+    def _serves_declared_contract(
+        self,
+        binding: SignalBinding,
+        entry: dict[str, Any],
+        mode: str,
+        ts: int,
+    ) -> bool:
+        '''Whether the series is served under the strategy's declared contract.
+
+        A strategy that declares a trade contract acts only while the
+        manifest entry names that contract's digest. A strategy that
+        declares none acts only on a binary series.
+        '''
+
+        declared = self._declared_digests.get(binding.strategy_id)
+        served = entry.get('trade_contract_digest')
+
+        if declared is None and mode == _BINARY:
+            return True
+
+        if declared is not None and served == declared:
+            return True
+
+        _log.warning(
+            'series not served under the declared trade contract, skipping tick',
+            extra={
+                'strategy_id': binding.strategy_id,
+                'series': binding.series,
+                'ts': ts,
+                'prediction_mode': mode,
+                'declared_digest': declared,
+                'served_digest': str(served) if served is not None else None,
+            },
+        )
+        return False
 
     def _read_manifest(self) -> dict[str, Any] | None:
         '''Read and parse the Conduit serving manifest, or None on miss.'''

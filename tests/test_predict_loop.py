@@ -26,6 +26,7 @@ from nexus.strategy.params import StrategyParams
 from nexus.strategy.predict_loop import PredictLoop
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
+from nexus.strategy.trade_contract import contract_digest
 
 _SERIES = 'time_15m'
 _TS = 1_700_000_000_000_000_000
@@ -34,6 +35,9 @@ _POLL_COUNT = 3
 _WAIT_SECONDS = 5
 _MISSING_PROBABILITIES = [None, float('nan')]
 _NON_FINITE_WARNING = 'non-finite probability, dispatching without it'
+_CONTRACT: dict[str, Any] = {'rule_version': 1, 'policy': {'product': {'kind': 'cash_spot'}}}
+_DIGEST = contract_digest(_CONTRACT)
+_DECLARING_PARAMS = {'strat_a': StrategyParams(raw={'trade_contract': _CONTRACT})}
 
 
 def _fixed_clock(moment: datetime) -> Callable[[], datetime]:
@@ -56,6 +60,7 @@ def _write_manifest(
     cohort_id: str = 'cohort_a',
     name: str = 'alpha',
     include_series: bool = True,
+    entry_fields: dict[str, Any] | None = None,
 ) -> None:
     entries: dict[str, Any] = {}
     if include_series:
@@ -65,6 +70,7 @@ def _write_manifest(
             'path': f'{series}/latest.arrow',
             'rows': 1,
             'max_ts': _TS,
+            **(entry_fields or {}),
         }
 
     manifest = {
@@ -144,6 +150,7 @@ def _make_loop(
     clock: Callable[[], datetime],
     action_submit: Callable[[list[Action], str], None] | None = None,
     binding: SignalBinding | None = None,
+    strategy_params: dict[str, StrategyParams] | None = None,
 ) -> PredictLoop:
     return PredictLoop(
         runner=runner,
@@ -153,6 +160,7 @@ def _make_loop(
         conduit_dir=conduit_dir,
         arrow_dir=arrow_dir,
         clock=clock,
+        strategy_params=strategy_params,
     )
 
 
@@ -210,6 +218,118 @@ def _count_polls(loop: PredictLoop, polls: int) -> threading.Event:
 
     loop._resolve_signal = counting  # type: ignore[method-assign]
     return polled
+
+
+class TestPredictionModeAndContract:
+
+    @pytest.mark.parametrize('entry_fields', [{}, {'prediction_mode': 'binary'}])
+    def test_binary_series_dispatches_to_an_undeclared_strategy(
+        self,
+        tmp_path: Path,
+        entry_fields: dict[str, Any],
+    ) -> None:
+
+        '''
+        A series with no mode, or the binary mode, dispatches to a strategy that declares no contract.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(tmp_path, now, entry_fields=entry_fields)
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_count == 1
+
+    @pytest.mark.parametrize('mode', ['signed', None, 3])
+    def test_unknown_prediction_mode_skips_dispatch(self, tmp_path: Path, mode: object) -> None:
+
+        '''
+        A manifest entry naming a mode other than binary or target_exposure is skipped.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'prediction_mode': mode, 'trade_contract_digest': _DIGEST},
+        )
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(
+            conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=_DECLARING_PARAMS,
+        )
+
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_count == 0
+
+    def test_target_exposure_series_skips_an_undeclared_strategy(self, tmp_path: Path) -> None:
+
+        '''
+        A strategy that declares no contract never acts on a target_exposure series.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'prediction_mode': 'target_exposure', 'trade_contract_digest': _DIGEST},
+        )
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_count == 0
+
+    @pytest.mark.parametrize('served', [None, 'f' * 64])
+    def test_declared_strategy_skips_another_served_contract(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        served: str | None,
+    ) -> None:
+
+        '''
+        A declaring strategy is skipped and warned while its series is served under another contract or none.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'trade_contract_digest': served},
+        )
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(
+            conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=_DECLARING_PARAMS,
+        )
+
+        with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            loop.tick_once(_binding())
+
+        warned = [r for r in caplog.records if r.message == 'series not served under the declared trade contract, skipping tick']
+        assert runner.dispatch_signal.call_count == 0
+        assert len(warned) == 1
+        assert warned[0].declared_digest == _DIGEST
+
+    def test_declared_strategy_resumes_when_its_contract_is_served_again(self, tmp_path: Path) -> None:
+
+        '''
+        A row skipped under another contract is dispatched once the series is served under the declared one.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'trade_contract_digest': 'f' * 64},
+        )
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        loop = _make_loop(
+            conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=_DECLARING_PARAMS,
+        )
+
+        loop.tick_once(_binding())
+        _write_manifest(conduit_dir, now, entry_fields={'trade_contract_digest': _DIGEST})
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_count == 1
 
 
 class TestPredictLoopTick:
@@ -699,10 +819,12 @@ class TestPredictLoopTick:
         '''
 
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        conduit_dir, arrow_dir = _build_fixture(tmp_path, now)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'trade_contract_digest': _DIGEST},
+        )
         runner = MagicMock(spec=StrategyRunner)
         runner.dispatch_signal.return_value = []
-        params = StrategyParams(raw={'trade_contract': {'rule_version': 1}})
+        params = _DECLARING_PARAMS['strat_a']
         loop = PredictLoop(
             runner=runner,
             signal_bindings=[_binding()],
