@@ -310,6 +310,33 @@ class TestPredictionModeAndContract:
         assert len(warned) == 1
         assert warned[0].declared_digest == _DIGEST
 
+    def test_skip_warns_again_on_a_new_bar(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+
+        '''
+        A skip still in force when the next bar is published is warned again for that bar.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'trade_contract_digest': 'f' * 64},
+        )
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(
+            conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=_DECLARING_PARAMS,
+        )
+
+        with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            loop.tick_once(_binding())
+            _write_conduit_frame(
+                conduit_dir,
+                rows=[{'ts': _TS + 1, 'prediction': 1, 'probability': 0.85, 'reason_code': 0}],
+            )
+            loop.tick_once(_binding())
+            loop.tick_once(_binding())
+
+        warned = [r.ts for r in caplog.records if r.message == 'series not served under the declared trade contract, skipping tick']
+        assert warned == [_TS, _TS + 1]
+
     def test_declared_strategy_resumes_when_its_contract_is_served_again(self, tmp_path: Path) -> None:
 
         '''
