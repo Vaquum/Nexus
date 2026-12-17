@@ -24,9 +24,11 @@ from nexus.strategy.executor import StrategyExecutor
 from nexus.strategy.loader import instantiate_strategy
 from nexus.strategy.params import StrategyParams
 from nexus.strategy.runner import StrategyRunner
+from nexus.strategy.trade_contract import load_trade_contract
 
 _ZERO = Decimal(0)
 _HUNDRED = Decimal('100')
+_DEFAULT_CONDUIT_DIR = Path('/opt/conduit')
 _log = structlog.get_logger()
 
 __all__ = ['SignalBinding', 'StartupSequencer']
@@ -53,7 +55,7 @@ class StartupSequencer:
     '''Orchestrates the startup sequence for a Manager instance.
 
     Executes steps in order: load manifest (source of account_id and
-    allocated_capital) → recover state (snapshot + WAL) → register with
+    allocated_capital) → bind trade contracts → recover state (snapshot + WAL) → register with
     Trading → reconcile capital → instantiate strategies → restore
     strategy state → replay strategy events → build signal bindings →
     register timers → determine mode → dispatch on_startup.
@@ -77,6 +79,9 @@ class StartupSequencer:
             are buffered into `_pending_startup_actions` for the
             launcher to drain via `drain_pending_startup_actions`
             once the runtime submitter is wired.
+        conduit_dir: Mount holding the Conduit serving manifest and each
+            series' published trade contract. Read only for strategies
+            that declare a `trade_contract_digest`.
     '''
 
     def __init__(
@@ -89,6 +94,7 @@ class StartupSequencer:
         health_evaluator: HealthEvaluator | None = None,
         health_snapshot: HealthSnapshot | None = None,
         action_submit: Callable[[list[Action], str], None] | None = None,
+        conduit_dir: Path = _DEFAULT_CONDUIT_DIR,
     ) -> None:
         if not isinstance(state_store, StateStore):
             msg = 'state_store must be a StateStore instance'
@@ -114,6 +120,7 @@ class StartupSequencer:
         self._health_evaluator = health_evaluator
         self._health_snapshot = health_snapshot
         self._action_submit = action_submit
+        self._conduit_dir = conduit_dir
 
         self._state: InstanceState | None = None
         self._manifest: Manifest | None = None
@@ -122,12 +129,24 @@ class StartupSequencer:
         self._signal_bindings: list[SignalBinding] = []
         self._timer_specs: dict[str, tuple[TimerSpec, ...]] = {}
         self._pending_startup_actions: dict[str, list[Action]] = {}
+        self._strategy_params: dict[str, StrategyParams] = {}
 
     @property
     def timer_specs(self) -> dict[str, tuple[TimerSpec, ...]]:
         '''Return registered timer specs by strategy_id.'''
 
         return dict(self._timer_specs)
+
+    @property
+    def strategy_params(self) -> dict[str, StrategyParams]:
+        '''Return the params each strategy's callbacks receive, by strategy_id.
+
+        A strategy that declares a `trade_contract_digest` receives its
+        contract under `trade_contract`; every other strategy receives
+        empty params.
+        '''
+
+        return dict(self._strategy_params)
 
     @property
     def signal_bindings(self) -> list[SignalBinding]:
@@ -172,6 +191,7 @@ class StartupSequencer:
         '''
 
         self._load_manifest()
+        self._bind_trade_contracts()
         self._recover_state()
         self._register_with_trading()
         self._reconcile_capital()
@@ -624,6 +644,40 @@ class StartupSequencer:
                 name=binding.name,
             )
 
+    def _bind_trade_contracts(self) -> None:
+        '''Load each declaring strategy's trade contract from the Conduit.
+
+        A strategy that declares a `trade_contract_digest` starts only
+        when its series' serving manifest entry names that digest and
+        the published contract hashes to it.
+        '''
+
+        if self._manifest is None:
+            raise StartupError('bind_trade_contracts', 'manifest not loaded')
+
+        for spec in self._manifest.strategies:
+            if spec.trade_contract_digest is None:
+                self._strategy_params[spec.strategy_id] = StrategyParams(raw={})
+                continue
+
+            try:
+                contract = load_trade_contract(
+                    self._conduit_dir, spec.signal.series, spec.trade_contract_digest,
+                )
+            except (OSError, ValueError) as e:
+                msg = f'strategy {spec.strategy_id} trade contract refused: {e}'
+                raise StartupError('bind_trade_contracts', msg) from e
+
+            self._strategy_params[spec.strategy_id] = StrategyParams(
+                raw={'trade_contract': contract},
+            )
+            _log.info(
+                'trade contract bound',
+                strategy_id=spec.strategy_id,
+                series=spec.signal.series,
+                trade_contract_digest=spec.trade_contract_digest,
+            )
+
     def _register_timers(self) -> None:
         '''Register strategy timers from manifest.
 
@@ -718,7 +772,7 @@ class StartupSequencer:
 
         for spec in self._manifest.strategies:
             capital_available = self._manifest.capital_pool * spec.capital_pct / _HUNDRED
-            params = StrategyParams(raw={})
+            params = self._strategy_params[spec.strategy_id]
             context = StrategyContext(
                 positions=(),
                 capital_available=capital_available,

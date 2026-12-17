@@ -347,6 +347,59 @@ class TestLoadManifest:
 
         assert manifest.strategies[0].max_price_deviation_bps == Decimal('25')
 
+    def test_trade_contract_digest_defaults_to_none(self, tmp_path: Path) -> None:
+
+        '''
+        A strategy that declares no trade contract has no digest.
+        '''
+
+        manifest = load_manifest(self._write_minimal(tmp_path))
+
+        assert manifest.strategies[0].trade_contract_digest is None
+
+    def test_trade_contract_digest_parses_per_strategy(self, tmp_path: Path) -> None:
+
+        '''
+        A strategy's declared trade contract digest is carried on its spec.
+        '''
+
+        path = tmp_path / 'manifest.yaml'
+        _write_strategy_file(tmp_path, 'strategies/momentum.py')
+        _write_yaml(
+            path,
+            'account_id: test_acct\n'
+            'allocated_capital: 10000\n'
+            'capital_pool: 10000\n'
+            'strategies:\n'
+            '  - id: momentum\n'
+            '    file: strategies/momentum.py\n'
+            '    signal:\n'
+            '      series: time_15m\n'
+            '      interval_seconds: 900\n'
+            '    capital_pct: 100\n'
+            f"    trade_contract_digest: '{'a' * 64}'\n",
+        )
+
+        manifest = load_manifest(path)
+
+        assert manifest.strategies[0].trade_contract_digest == 'a' * 64
+
+    @pytest.mark.parametrize('digest', ['A' * 64, 'a' * 63, 'g' * 64, 7])
+    def test_invalid_trade_contract_digest_rejected(self, digest: object) -> None:
+
+        '''
+        A digest that is not 64 lowercase hex characters is refused.
+        '''
+
+        with pytest.raises(ValueError, match='trade_contract_digest'):
+            StrategySpec(
+                strategy_id='test',
+                file='test.py',
+                signal=_signal(),
+                capital_pct=Decimal('50'),
+                trade_contract_digest=digest,  # type: ignore[arg-type]
+            )
+
     def test_reconciliation_mismatch_response_defaults_to_halt(
         self, tmp_path: Path,
     ) -> None:

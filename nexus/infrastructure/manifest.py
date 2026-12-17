@@ -8,6 +8,7 @@ existence and Python syntax.
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -27,6 +28,7 @@ __all__ = ['Manifest', 'SignalSpec', 'StrategySpec', 'TimerSpec', 'load_manifest
 
 _ZERO = Decimal('0')
 _ONE_HUNDRED = Decimal('100')
+_DIGEST_PATTERN = re.compile('[0-9a-f]{64}')
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,10 @@ class StrategySpec:
             collar in bps. When set, an ENTER whose `action.reference_price`
             deviates from the venue book mid by more than this many bps is
             rejected; the strategy creator opts in by configuring it.
+        trade_contract_digest: Optional SHA-256 digest of the Limen trade
+            contract the strategy trades under. When set, the strategy
+            only acts on its series while the series is served under this
+            contract; a strategy on a `target_exposure` series must set it.
     '''
 
     strategy_id: str
@@ -129,6 +135,7 @@ class StrategySpec:
     capital_pct: Decimal
     timers: tuple[TimerSpec, ...] = ()
     max_price_deviation_bps: Decimal | None = None
+    trade_contract_digest: str | None = None
 
     def __post_init__(self) -> None:
         '''Validate strategy specification invariants.'''
@@ -169,6 +176,13 @@ class StrategySpec:
                 'StrategySpec.max_price_deviation_bps must be a finite '
                 'non-negative Decimal or None'
             )
+            raise ValueError(msg)
+
+        if self.trade_contract_digest is not None and (
+            not isinstance(self.trade_contract_digest, str)
+            or _DIGEST_PATTERN.fullmatch(self.trade_contract_digest) is None
+        ):
+            msg = 'StrategySpec.trade_contract_digest must be 64 lowercase hex characters or None'
             raise ValueError(msg)
 
         if not isinstance(self.timers, tuple):
@@ -553,6 +567,7 @@ def load_manifest(path: Path) -> Manifest:
                 capital_pct=capital_pct,
                 timers=tuple(timer_specs),
                 max_price_deviation_bps=max_price_deviation_bps,
+                trade_contract_digest=raw_spec.get('trade_contract_digest'),
             )
         )
 
