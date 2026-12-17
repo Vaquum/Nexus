@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -396,6 +397,14 @@ class PredictLoop:
         if ts <= self._last_ts.get(key, -1):
             return None
 
+        if row['prediction'] is None:
+            _log.warning(
+                'null prediction, skipping tick',
+                extra={'series': series, 'ts': ts},
+            )
+            self._last_ts[key] = ts
+            return None
+
         prediction = int(row['prediction'])
         if prediction not in (0, 1):
             _log.warning(
@@ -410,11 +419,20 @@ class PredictLoop:
         if close is None:
             return None
 
+        probability = row['probability']
+        probs = None if probability is None else float(probability)
+        if probs is not None and not math.isfinite(probs):
+            _log.warning(
+                'non-finite probability, dispatching without it',
+                extra={'series': series, 'ts': ts, 'probability': str(probs)},
+            )
+            probs = None
+
         signal = Signal(
             predictor_fn_id=f'{binding.strategy_id}:{series}',
             values={
                 '_preds': prediction,
-                '_probs': float(row['probability']),
+                '_probs': probs,
                 'close': float(close),
             },
             timestamp=self._clock(),

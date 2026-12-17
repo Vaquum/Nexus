@@ -19,7 +19,9 @@ from nexus.core.domain.enums import OperationalMode, OrderSide
 from nexus.core.domain.order_types import ExecutionMode, OrderType
 from nexus.startup.sequencer import SignalBinding
 from nexus.strategy.action import Action, ActionType
+from nexus.strategy.base import Strategy
 from nexus.strategy.context import StrategyContext
+from nexus.strategy.executor import StrategyExecutor
 from nexus.strategy.predict_loop import PredictLoop
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
@@ -27,6 +29,10 @@ from nexus.strategy.signal import Signal
 _SERIES = 'time_15m'
 _TS = 1_700_000_000_000_000_000
 _CLOSE = 70500.0
+_POLL_COUNT = 3
+_WAIT_SECONDS = 5
+_MISSING_PROBABILITIES = [None, float('nan')]
+_NON_FINITE_WARNING = 'non-finite probability, dispatching without it'
 
 
 def _fixed_clock(moment: datetime) -> Callable[[], datetime]:
@@ -160,6 +166,50 @@ def _binding(
     )
 
 
+def _strategy_runner() -> tuple[MagicMock, StrategyRunner]:
+
+    '''
+    Create a StrategyRunner around a mocked Strategy so calls to `on_signal` can be counted.
+
+    Returns:
+        tuple[MagicMock, StrategyRunner]: The mocked strategy and the runner dispatching to it
+    '''
+
+    strategy = MagicMock(spec=Strategy)
+    strategy.strategy_id = 'strat_a'
+    strategy.on_signal.return_value = []
+    return strategy, StrategyRunner({'strat_a': StrategyExecutor(strategy)})
+
+
+def _count_polls(loop: PredictLoop, polls: int) -> threading.Event:
+
+    '''
+    Create an event that is set once the loop has resolved a signal the given number of times.
+
+    Args:
+        loop (PredictLoop): Loop whose signal resolution is counted
+        polls (int): Number of resolutions after which the event is set
+
+    Returns:
+        threading.Event: Event set after the given number of resolutions
+    '''
+
+    polled = threading.Event()
+    resolve = loop._resolve_signal
+    count = 0
+
+    def counting(binding: SignalBinding) -> tuple[Signal, int] | None:
+        nonlocal count
+        result = resolve(binding)
+        count += 1
+        if count >= polls:
+            polled.set()
+        return result
+
+    loop._resolve_signal = counting  # type: ignore[method-assign]
+    return polled
+
+
 class TestPredictLoopTick:
 
     def test_emits_signal_and_dispatches(self, tmp_path: Path) -> None:
@@ -284,6 +334,108 @@ class TestPredictLoopTick:
         loop.tick_once(_binding())
 
         assert runner.dispatch_signal.call_count == 0
+
+    def test_null_probability_dispatches_with_none_probs(self, tmp_path: Path) -> None:
+
+        '''
+        A row without a probability reaches the strategy with `_probs` set to None.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir = tmp_path / 'conduit'
+        arrow_dir = tmp_path / 'arrow'
+        conduit_dir.mkdir()
+        arrow_dir.mkdir()
+        _write_manifest(conduit_dir, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': 1, 'probability': None, 'reason_code': 0},
+            ],
+        )
+        _write_arrow_frame(arrow_dir)
+
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+
+        loop.tick_once(_binding())
+
+        assert runner.dispatch_signal.call_count == 1
+        signal = runner.dispatch_signal.call_args[0][1]
+        assert signal.get('_preds') == 1
+        assert '_probs' in signal.values
+        assert signal.get('_probs') is None
+
+    @pytest.mark.parametrize(
+        ('probability', 'warnings'),
+        [(None, 0), (float('nan'), 1)],
+    )
+    def test_null_probability_reaches_on_signal_once(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        probability: float | None,
+        warnings: int,
+    ) -> None:
+
+        '''
+        A row with a null or NaN probability reaches `on_signal` once however many times it is polled, and only a NaN is logged.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(tmp_path, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': 1, 'probability': probability, 'reason_code': 0},
+            ],
+        )
+
+        strategy, runner = _strategy_runner()
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+        binding = _binding()
+
+        with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            for _ in range(_POLL_COUNT):
+                loop.tick_once(binding)
+
+        logged = [r for r in caplog.records if r.message == _NON_FINITE_WARNING]
+        assert strategy.on_signal.call_count == 1
+        assert strategy.on_signal.call_args[0][0].get('_probs') is None
+        assert len(logged) == warnings
+
+    def test_null_prediction_skips_dispatch_and_is_not_retried(
+        self,
+        tmp_path: Path,
+    ) -> None:
+
+        '''
+        A row without a prediction is skipped and its timestamp is recorded so the next tick ignores it.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir = tmp_path / 'conduit'
+        arrow_dir = tmp_path / 'arrow'
+        conduit_dir.mkdir()
+        arrow_dir.mkdir()
+        _write_manifest(conduit_dir, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': None, 'probability': 0.85, 'reason_code': 0},
+            ],
+        )
+        _write_arrow_frame(arrow_dir)
+
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+        binding = _binding()
+
+        loop.tick_once(binding)
+
+        assert runner.dispatch_signal.call_count == 0
+        assert loop._last_ts[(binding.strategy_id, binding.series)] == _TS
 
     def test_z_suffixed_generated_at_is_parsed(self, tmp_path: Path) -> None:
         '''A `Z`-suffixed manifest timestamp parses as UTC and dispatches.'''
@@ -683,6 +835,75 @@ class TestPredictLoopScheduler:
             loop.stop()
 
         assert runner.dispatch_signal.call_args[0][0] == 'strat_a'
+
+    @pytest.mark.parametrize('probability', _MISSING_PROBABILITIES)
+    def test_scheduler_null_probability_reaches_on_signal_once(
+        self,
+        tmp_path: Path,
+        probability: float | None,
+    ) -> None:
+
+        '''
+        On the scheduled path a row with a null or NaN probability reaches `on_signal` exactly once.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(tmp_path, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': 1, 'probability': probability, 'reason_code': 0},
+            ],
+        )
+
+        strategy, runner = _strategy_runner()
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+        polled = _count_polls(loop, _POLL_COUNT)
+
+        loop.start()
+        try:
+            assert polled.wait(timeout=_WAIT_SECONDS)
+        finally:
+            loop.stop()
+
+        assert strategy.on_signal.call_count == 1
+        assert strategy.on_signal.call_args[0][0].get('_probs') is None
+
+    def test_scheduler_null_prediction_warns_once(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+
+        '''
+        On the scheduled path a row without a prediction is skipped and logged once, then left alone.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(tmp_path, now)
+        _write_conduit_frame(
+            conduit_dir,
+            rows=[
+                {'ts': _TS, 'prediction': None, 'probability': 0.85, 'reason_code': 0},
+            ],
+        )
+
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now))
+        polled = _count_polls(loop, _POLL_COUNT)
+
+        with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            loop.start()
+            try:
+                assert polled.wait(timeout=_WAIT_SECONDS)
+            finally:
+                loop.stop()
+
+        skipped = [r for r in caplog.records if r.message == 'null prediction, skipping tick']
+        failed = [r for r in caplog.records if r.message == 'predict tick failed']
+        assert runner.dispatch_signal.call_count == 0
+        assert len(skipped) == 1
+        assert failed == []
 
     def test_read_error_in_one_tick_does_not_stop_loop(self, tmp_path: Path) -> None:
         '''A first-tick read failure is caught; once the data appears the
