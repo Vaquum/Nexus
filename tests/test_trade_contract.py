@@ -11,6 +11,7 @@ import pytest
 from nexus.strategy.trade_contract import (
     contract_digest,
     contract_product_kind,
+    frozen_contract,
     load_trade_contract,
 )
 
@@ -95,6 +96,46 @@ class TestContractProductKind:
 
         with pytest.raises(ValueError, match=r'policy\.product\.kind'):
             contract_product_kind(contract)
+
+
+class TestFrozenContract:
+
+    def test_nested_mapping_refuses_changes(self) -> None:
+
+        '''
+        A mapping nested in the frozen contract cannot be changed.
+        '''
+
+        frozen = frozen_contract(_CONTRACT)
+
+        with pytest.raises(TypeError):
+            frozen['policy']['product']['kind'] = 'linear_perpetual'
+
+    def test_lists_become_tuples(self) -> None:
+
+        '''
+        A list in the contract is returned as a tuple.
+        '''
+
+        frozen = frozen_contract({'policy': {'venues': ['binance', {'name': 'okx'}]}})
+
+        venues = frozen['policy']['venues']
+        assert venues == ('binance', {'name': 'okx'})
+        with pytest.raises(TypeError):
+            venues[1]['name'] = 'kraken'
+
+    def test_leaves_the_original_unchanged(self) -> None:
+
+        '''
+        A change to the original after freezing does not reach the frozen copy.
+        '''
+
+        contract = json.loads(json.dumps(_CONTRACT))
+
+        frozen = frozen_contract(contract)
+        contract['policy']['product']['kind'] = 'linear_perpetual'
+
+        assert frozen['policy']['product']['kind'] == 'cash_spot'
 
 
 class TestLoadTradeContract:

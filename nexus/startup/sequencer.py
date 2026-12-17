@@ -24,7 +24,11 @@ from nexus.strategy.executor import StrategyExecutor
 from nexus.strategy.loader import instantiate_strategy
 from nexus.strategy.params import StrategyParams
 from nexus.strategy.runner import StrategyRunner
-from nexus.strategy.trade_contract import load_trade_contract
+from nexus.strategy.trade_contract import (
+    contract_product_kind,
+    frozen_contract,
+    load_trade_contract,
+)
 
 _ZERO = Decimal(0)
 _HUNDRED = Decimal('100')
@@ -43,12 +47,18 @@ class SignalBinding:
         series: Conduit series identifier read from the serving manifest.
         interval_seconds: How often to poll Conduit for a new prediction.
         name: Optional human-readable cohort/series label for logs.
+        trade_contract_digest: Digest of the trade contract the strategy
+            declares, or None when it declares none.
+        product_kind: Product kind of the declared trade contract, such
+            as `cash_spot`, or None when the strategy declares none.
     '''
 
     strategy_id: str
     series: str
     interval_seconds: int
     name: str | None = None
+    trade_contract_digest: str | None = None
+    product_kind: str | None = None
 
 
 class StartupSequencer:
@@ -130,6 +140,7 @@ class StartupSequencer:
         self._timer_specs: dict[str, tuple[TimerSpec, ...]] = {}
         self._pending_startup_actions: dict[str, list[Action]] = {}
         self._strategy_params: dict[str, StrategyParams] = {}
+        self._product_kinds: dict[str, str] = {}
 
     @property
     def timer_specs(self) -> dict[str, tuple[TimerSpec, ...]]:
@@ -631,6 +642,8 @@ class StartupSequencer:
                 series=spec.signal.series,
                 interval_seconds=spec.signal.interval_seconds,
                 name=spec.signal.name,
+                trade_contract_digest=spec.trade_contract_digest,
+                product_kind=self._product_kinds.get(spec.strategy_id),
             )
             for spec in self._manifest.strategies
         ]
@@ -668,8 +681,9 @@ class StartupSequencer:
                 msg = f'strategy {spec.strategy_id} trade contract refused: {e}'
                 raise StartupError('bind_trade_contracts', msg) from e
 
+            self._product_kinds[spec.strategy_id] = contract_product_kind(contract)
             self._strategy_params[spec.strategy_id] = StrategyParams(
-                raw={'trade_contract': contract},
+                raw={'trade_contract': frozen_contract(contract)},
             )
             _log.info(
                 'trade contract bound',

@@ -14,9 +14,10 @@ import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
-__all__ = ['contract_digest', 'contract_product_kind', 'load_trade_contract']
+__all__ = ['contract_digest', 'contract_product_kind', 'frozen_contract', 'load_trade_contract']
 
 _MANIFEST_NAME = 'serving_manifest.json'
 _CONTRACT_NAME = 'trade_contract.json'
@@ -62,6 +63,29 @@ def contract_product_kind(contract: Mapping[str, Any]) -> str:
         raise ValueError(msg)
 
     return kind
+
+
+def frozen_contract(value: Any) -> Any:
+    '''Return a read-only copy of a trade contract.
+
+    Every mapping becomes a read-only mapping and every list a tuple, at
+    every depth, so a strategy callback cannot change the contract that
+    another callback receives.
+
+    Args:
+        value: Trade contract, or any value nested in one.
+
+    Returns:
+        The read-only copy.
+    '''
+
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: frozen_contract(item) for key, item in value.items()})
+
+    if isinstance(value, list):
+        return tuple(frozen_contract(item) for item in value)
+
+    return value
 
 
 def load_trade_contract(conduit_dir: Path, series: str, digest: str) -> dict[str, Any]:

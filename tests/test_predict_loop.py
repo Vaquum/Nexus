@@ -26,7 +26,7 @@ from nexus.strategy.params import StrategyParams
 from nexus.strategy.predict_loop import PredictLoop
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
-from nexus.strategy.trade_contract import contract_digest, load_trade_contract
+from nexus.strategy.trade_contract import contract_digest, contract_product_kind, load_trade_contract
 
 _SERIES = 'time_15m'
 _TS = 1_700_000_000_000_000_000
@@ -176,6 +176,16 @@ def _binding(
     )
 
 
+def _declared_binding(contract: dict[str, Any] = _CONTRACT) -> SignalBinding:
+    return SignalBinding(
+        strategy_id='strat_a',
+        series=_SERIES,
+        interval_seconds=1,
+        trade_contract_digest=contract_digest(contract),
+        product_kind=contract_product_kind(contract),
+    )
+
+
 def _strategy_runner() -> tuple[MagicMock, StrategyRunner]:
 
     '''
@@ -259,7 +269,7 @@ class TestPredictionModeAndContract:
             conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=_DECLARING_PARAMS,
         )
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
 
         assert runner.dispatch_signal.call_count == 0
 
@@ -302,8 +312,8 @@ class TestPredictionModeAndContract:
         )
 
         with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
-            loop.tick_once(_binding())
-            loop.tick_once(_binding())
+            loop.tick_once(_declared_binding())
+            loop.tick_once(_declared_binding())
 
         warned = [r for r in caplog.records if r.message == 'series not served under the declared trade contract, skipping tick']
         assert runner.dispatch_signal.call_count == 0
@@ -326,16 +336,80 @@ class TestPredictionModeAndContract:
         )
 
         with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
-            loop.tick_once(_binding())
+            loop.tick_once(_declared_binding())
             _write_conduit_frame(
                 conduit_dir,
                 rows=[{'ts': _TS + 1, 'prediction': 1, 'probability': 0.85, 'reason_code': 0}],
             )
-            loop.tick_once(_binding())
-            loop.tick_once(_binding())
+            loop.tick_once(_declared_binding())
+            loop.tick_once(_declared_binding())
 
         warned = [r.ts for r in caplog.records if r.message == 'series not served under the declared trade contract, skipping tick']
         assert warned == [_TS, _TS + 1]
+
+    def test_declared_binding_skips_another_contract_without_params(self, tmp_path: Path) -> None:
+
+        '''
+        A binding declaring a contract is skipped under another one even when the loop is given no params.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'trade_contract_digest': 'f' * 64},
+        )
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), binding=_declared_binding())
+
+        loop.tick_once(_declared_binding())
+
+        assert runner.dispatch_signal.call_count == 0
+
+    def test_binding_contract_outranks_params(self, tmp_path: Path) -> None:
+
+        '''
+        A cash_spot binding refuses a negative target even when the params passed to callbacks hold a perpetual contract.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir, _ = _signed_fixture(tmp_path, now, -0.4)
+        params = {'strat_a': StrategyParams(raw={'trade_contract': _PERPETUAL_CONTRACT})}
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(
+            conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), binding=_declared_binding(), strategy_params=params,
+        )
+
+        loop.tick_once(_declared_binding())
+
+        assert runner.dispatch_signal.call_count == 0
+
+    def test_alternating_skip_reasons_warn_once_each_per_bar(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+
+        '''
+        Skip reasons that alternate on one bar are each warned once.
+        '''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit_dir, arrow_dir = _build_fixture(
+            tmp_path, now, entry_fields={'prediction_mode': 'signed', 'trade_contract_digest': _DIGEST},
+        )
+        runner = MagicMock(spec=StrategyRunner)
+        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), binding=_declared_binding())
+
+        with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
+            loop.tick_once(_declared_binding())
+            _write_manifest(conduit_dir, now, entry_fields={'trade_contract_digest': 'f' * 64})
+            loop.tick_once(_declared_binding())
+            _write_manifest(conduit_dir, now, entry_fields={'prediction_mode': 'signed', 'trade_contract_digest': _DIGEST})
+            loop.tick_once(_declared_binding())
+
+        assert [r.message for r in caplog.records] == [
+            'unknown prediction mode, skipping tick',
+            'series not served under the declared trade contract, skipping tick',
+        ]
 
     def test_declared_strategy_resumes_when_its_contract_is_served_again(self, tmp_path: Path) -> None:
 
@@ -353,9 +427,9 @@ class TestPredictionModeAndContract:
             conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=_DECLARING_PARAMS,
         )
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
         _write_manifest(conduit_dir, now, entry_fields={'trade_contract_digest': _DIGEST})
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
 
         assert runner.dispatch_signal.call_count == 1
 
@@ -397,7 +471,7 @@ class TestTargetExposureIntake:
         runner.dispatch_signal.return_value = []
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
 
         signal = runner.dispatch_signal.call_args[0][1]
         assert signal.get('_preds') == prediction
@@ -422,8 +496,8 @@ class TestTargetExposureIntake:
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
         with caplog.at_level('WARNING', logger='nexus.strategy.predict_loop'):
-            loop.tick_once(_binding())
-            loop.tick_once(_binding())
+            loop.tick_once(_declared_binding())
+            loop.tick_once(_declared_binding())
 
         assert runner.dispatch_signal.call_count == 0
         assert [r.message for r in caplog.records] == ['target exposure out of bounds, skipping tick']
@@ -440,7 +514,7 @@ class TestTargetExposureIntake:
         runner.dispatch_signal.return_value = []
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding(_PERPETUAL_CONTRACT))
 
         assert runner.dispatch_signal.call_args[0][1].get('_preds') == -0.4
 
@@ -456,7 +530,7 @@ class TestTargetExposureIntake:
         runner = MagicMock(spec=StrategyRunner)
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding(_PERPETUAL_CONTRACT))
 
         assert runner.dispatch_signal.call_count == 0
 
@@ -514,7 +588,7 @@ class TestSignedSeriesEndToEnd:
         strategy, runner = _strategy_runner()
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
 
         signal, received, _ = strategy.on_signal.call_args[0]
         assert signal.get('_preds') == 0.35
@@ -532,7 +606,7 @@ class TestSignedSeriesEndToEnd:
         strategy, runner = _strategy_runner()
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
 
         assert strategy.on_signal.call_count == 0
 
@@ -547,7 +621,7 @@ class TestSignedSeriesEndToEnd:
         strategy, runner = _strategy_runner()
         loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
         _write_manifest(
             conduit_dir,
             now,
@@ -559,7 +633,7 @@ class TestSignedSeriesEndToEnd:
             prediction_dtype=pl.Float64,
         )
         _write_arrow_frame(arrow_dir, rows=[{'ts': _TS + 1, 'close': _CLOSE}])
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
 
         assert strategy.on_signal.call_count == 1
         assert strategy.on_signal.call_args[0][0].get('_preds') == 0.35
@@ -573,7 +647,9 @@ class TestSignedSeriesEndToEnd:
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         conduit_dir, arrow_dir, params = _published_signed_series(tmp_path, now, 0.35)
         strategy, runner = _strategy_runner()
-        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
+        loop = _make_loop(
+            conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), binding=_declared_binding(), strategy_params=params,
+        )
         polled = _count_polls(loop, _POLL_COUNT)
 
         loop.start()
@@ -601,7 +677,9 @@ class TestSignedSeriesEndToEnd:
             entry_fields={'prediction_mode': 'target_exposure', 'trade_contract_digest': 'f' * 64},
         )
         strategy, runner = _strategy_runner()
-        loop = _make_loop(conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), strategy_params=params)
+        loop = _make_loop(
+            conduit_dir, arrow_dir, runner, clock=_fixed_clock(now), binding=_declared_binding(), strategy_params=params,
+        )
         polled = _count_polls(loop, _POLL_COUNT)
 
         loop.start()
@@ -1108,7 +1186,7 @@ class TestPredictLoopTick:
         params = _DECLARING_PARAMS['strat_a']
         loop = PredictLoop(
             runner=runner,
-            signal_bindings=[_binding()],
+            signal_bindings=[_declared_binding()],
             context_provider=_context_provider,
             conduit_dir=conduit_dir,
             arrow_dir=arrow_dir,
@@ -1116,7 +1194,7 @@ class TestPredictLoopTick:
             strategy_params={'strat_a': params},
         )
 
-        loop.tick_once(_binding())
+        loop.tick_once(_declared_binding())
 
         assert runner.dispatch_signal.call_args[0][2] is params
 

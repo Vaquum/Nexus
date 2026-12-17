@@ -1247,6 +1247,50 @@ class TestTradeContractBinding:
         assert dict(params['signed_strat'].raw) == {'trade_contract': _CONTRACT}
         assert dict(params['binary_strat'].raw) == {}
 
+    def test_bindings_carry_the_declared_contract(self, tmp_path: Path) -> None:
+
+        '''
+        The declaring strategy's binding names its digest and product kind; the other names neither.
+        '''
+
+        conduit_dir = tmp_path / 'conduit'
+        _publish_contract(conduit_dir, _CONTRACT, _DIGEST)
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=conduit_dir,
+        )
+        sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
+
+        sequencer._build_signal_bindings()
+
+        bindings = {b.strategy_id: (b.trade_contract_digest, b.product_kind) for b in sequencer.signal_bindings}
+        assert bindings == {'signed_strat': (_DIGEST, 'cash_spot'), 'binary_strat': (None, None)}
+
+    def test_callback_cannot_change_the_bound_contract(self, tmp_path: Path) -> None:
+
+        '''
+        The contract in params refuses changes at every depth, so the binding keeps the validated one.
+        '''
+
+        conduit_dir = tmp_path / 'conduit'
+        _publish_contract(conduit_dir, _CONTRACT, _DIGEST)
+        sequencer = _make_sequencer(
+            manifest_path=_write_declaring_manifest(tmp_path),
+            strategies_base_path=tmp_path,
+            conduit_dir=conduit_dir,
+        )
+        sequencer._load_manifest()
+        sequencer._bind_trade_contracts()
+        contract = sequencer.strategy_params['signed_strat'].get('trade_contract')
+
+        with pytest.raises(TypeError):
+            contract['policy']['product']['kind'] = 'linear_perpetual'
+
+        sequencer._build_signal_bindings()
+        assert sequencer.signal_bindings[0].product_kind == 'cash_spot'
+
     def test_on_startup_receives_the_contract(self, tmp_path: Path) -> None:
 
         '''

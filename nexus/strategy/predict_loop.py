@@ -49,7 +49,6 @@ from nexus.strategy.context import StrategyContext
 from nexus.strategy.params import StrategyParams
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
-from nexus.strategy.trade_contract import contract_digest, contract_product_kind
 
 __all__ = ['ActionSubmitter', 'PredictLoop']
 
@@ -220,16 +219,6 @@ class PredictLoop:
         self._arrow_dir = arrow_dir
         self._clock = clock
         self._strategy_params = dict(strategy_params or {})
-        self._declared_digests = {
-            strategy_id: contract_digest(params.get('trade_contract'))
-            for strategy_id, params in self._strategy_params.items()
-            if params.get('trade_contract') is not None
-        }
-        self._product_kinds = {
-            strategy_id: contract_product_kind(params.get('trade_contract'))
-            for strategy_id, params in self._strategy_params.items()
-            if params.get('trade_contract') is not None
-        }
         self._running = False
         self._lock = threading.Lock()
         self._scheduler_thread: threading.Thread | None = None
@@ -237,7 +226,7 @@ class PredictLoop:
         self._next_due: dict[str, float] = {}
         self._last_ts: dict[tuple[str, str], int] = {}
         self._last_cohort: dict[tuple[str, str], str] = {}
-        self._last_skip: dict[tuple[str, str], tuple[str, int]] = {}
+        self._last_skip: dict[tuple[str, str], tuple[int, set[str]]] = {}
 
     @property
     def running(self) -> bool:
@@ -486,7 +475,7 @@ class PredictLoop:
         declares none acts only on a binary series.
         '''
 
-        declared = self._declared_digests.get(binding.strategy_id)
+        declared = binding.trade_contract_digest
         served = entry.get('trade_contract_digest')
 
         if declared is None and mode == _BINARY:
@@ -533,7 +522,7 @@ class PredictLoop:
             message = 'non-binary prediction, skipping tick'
         else:
             target = float(value)
-            short = target < 0 and self._product_kinds[binding.strategy_id] == _CASH_SPOT
+            short = target < 0 and binding.product_kind == _CASH_SPOT
             if math.isfinite(target) and abs(target) <= _MAX_ABS_TARGET and not short:
                 return target
             message = 'target exposure out of bounds, skipping tick'
@@ -560,10 +549,15 @@ class PredictLoop:
         first poll only.
         '''
 
-        if self._last_skip.get(key) == (message, ts):
+        logged_ts, reasons = self._last_skip.get(key, (ts, set()))
+        if logged_ts != ts:
+            reasons = set()
+
+        if message in reasons:
             return
 
-        self._last_skip[key] = (message, ts)
+        reasons.add(message)
+        self._last_skip[key] = (ts, reasons)
         _log.warning(message, extra=extra)
 
     def _read_manifest(self) -> dict[str, Any] | None:
