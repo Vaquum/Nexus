@@ -49,7 +49,7 @@ from nexus.strategy.context import StrategyContext
 from nexus.strategy.params import StrategyParams
 from nexus.strategy.runner import StrategyRunner
 from nexus.strategy.signal import Signal
-from nexus.strategy.trade_contract import contract_digest
+from nexus.strategy.trade_contract import contract_digest, contract_product_kind
 
 __all__ = ['ActionSubmitter', 'PredictLoop']
 
@@ -66,6 +66,8 @@ _USABLE_REASON_CODE = 0
 _BINARY = 'binary'
 _TARGET_EXPOSURE = 'target_exposure'
 _PREDICTION_MODES = (_BINARY, _TARGET_EXPOSURE)
+_CASH_SPOT = 'cash_spot'
+_MAX_ABS_TARGET = 1.0
 _MAX_MANIFEST_AGE_SECONDS = 120.0
 
 _DEFAULT_CONDUIT_DIR = Path('/opt/conduit')
@@ -220,6 +222,11 @@ class PredictLoop:
         self._strategy_params = dict(strategy_params or {})
         self._declared_digests = {
             strategy_id: contract_digest(params.get('trade_contract'))
+            for strategy_id, params in self._strategy_params.items()
+            if params.get('trade_contract') is not None
+        }
+        self._product_kinds = {
+            strategy_id: contract_product_kind(params.get('trade_contract'))
             for strategy_id, params in self._strategy_params.items()
             if params.get('trade_contract') is not None
         }
@@ -430,14 +437,9 @@ class PredictLoop:
         if not self._serves_declared_contract(binding, entry, mode, ts):
             return None
 
-        if row['prediction'] not in (0, 1):
-            _log.warning(
-                'non-binary prediction, skipping tick',
-                extra={'series': series, 'ts': ts, 'prediction': row['prediction']},
-            )
+        prediction = self._accepted_prediction(binding, mode, row['prediction'], ts)
+        if prediction is None:
             return None
-
-        prediction = int(row['prediction'])
 
         self._log_cohort(key, series, entry)
 
@@ -458,6 +460,7 @@ class PredictLoop:
             predictor_fn_id=f'{binding.strategy_id}:{series}',
             values={
                 '_preds': prediction,
+                '_prediction_mode': mode,
                 '_probs': probs,
                 'close': float(close),
             },
@@ -501,6 +504,40 @@ class PredictLoop:
             },
         )
         return False
+
+    def _accepted_prediction(
+        self,
+        binding: SignalBinding,
+        mode: str,
+        value: float,
+        ts: int,
+    ) -> int | float | None:
+        '''Return the prediction to dispatch under the series' mode, or None.
+
+        A binary series accepts exactly 0 or 1 and dispatches it as an
+        int. A `target_exposure` series accepts a finite target in
+        [-1, 1], and no negative target when the strategy's contract
+        trades `cash_spot`, the bounds Limen's engine enforces; it
+        dispatches the target as a float. Any other value is logged and
+        skipped.
+        '''
+
+        if mode == _BINARY:
+            if value in (0, 1):
+                return int(value)
+            message = 'non-binary prediction, skipping tick'
+        else:
+            target = float(value)
+            short = target < 0 and self._product_kinds[binding.strategy_id] == _CASH_SPOT
+            if math.isfinite(target) and abs(target) <= _MAX_ABS_TARGET and not short:
+                return target
+            message = 'target exposure out of bounds, skipping tick'
+
+        _log.warning(
+            message,
+            extra={'series': binding.series, 'ts': ts, 'prediction': value},
+        )
+        return None
 
     def _read_manifest(self) -> dict[str, Any] | None:
         '''Read and parse the Conduit serving manifest, or None on miss.'''
