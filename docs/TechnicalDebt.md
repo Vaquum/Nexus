@@ -1147,7 +1147,7 @@ Dedupe keys on `ts` alone. If Furnace publishes a row, then re-publishes the sam
 **Severity**: Low (about 8 seconds of suite time; some CI timing risk, compare #89)
 **Module**: `tests/test_predict_loop.py`
 
-`test_scheduler_null_probability_reaches_on_signal_once` and `test_scheduler_null_prediction_warns_once` start the scheduler and wait for three real polls at a one-second interval, with a five-second limit. The first is parametrized over a null and a NaN probability, so the scheduler starts three times.
+`test_scheduler_null_probability_reaches_on_signal_once` and `test_scheduler_null_prediction_warns_once` start the scheduler and wait for three real polls at a one-second interval, with a five-second limit. The first is parametrized over a null and a NaN probability, so it starts the scheduler twice, and the two tests together start it three times.
 
 **When to fix**: If the suite's run time or CI timing becomes a problem.
 **Migration**: Drive the scheduler from an injected clock or a shorter interval so the tests do not depend on wall-clock time.
