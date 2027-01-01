@@ -458,6 +458,57 @@ _PERPETUAL_CONTRACT: dict[str, Any] = {'rule_version': 1, 'policy': {'product': 
 
 class TestTargetExposureIntake:
 
+    @pytest.mark.parametrize('switch', ['signed', 'binary', 'from_binary', 'round_trip', 'refresh', 'missing', 'null'])
+    def test_manifest_switch_retries_same_bar(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str,
+    ) -> None:
+        '''A replacement during the read cannot dispatch or consume the bar, even on a round trip.'''
+
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conduit, arrow, params = _signed_fixture(tmp_path, now, 0.35)
+        binding = _declared_binding()
+        if switch == 'from_binary':
+            _write_manifest(conduit, now)
+            binding = _binding()
+            params = {}
+        manifest = conduit / 'serving_manifest.json'
+        original = manifest.read_bytes()
+        frame = conduit / _SERIES / 'latest.arrow'
+        initial = frame.read_bytes()
+        runner = MagicMock(spec=StrategyRunner)
+        runner.dispatch_signal.return_value = []
+        loop = _make_loop(conduit, arrow, runner, clock=_fixed_clock(now), strategy_params=params)
+        read = loop._latest_usable_row
+
+        def replace_during_read(path: str) -> dict[str, Any] | None:
+            staged = conduit / 'next.json'
+            manifest.rename(staged)
+            if switch != 'missing':
+                _write_manifest(conduit, now, include_series=False)
+            if switch != 'refresh':
+                prediction = {'binary': 0.0, 'from_binary': 1.0, 'null': None}.get(switch, 0.75)
+                _write_conduit_frame(
+                    conduit, prediction_dtype=pl.Float64,
+                    rows=[{'ts': _TS, 'prediction': prediction, 'probability': None, 'reason_code': 0}],
+                )
+            row = read(path)
+            if switch in ('round_trip', 'refresh'):
+                manifest.write_bytes(original)
+                frame.write_bytes(initial)
+            return row
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, '_latest_usable_row', replace_during_read)
+            loop.tick_once(binding)
+        runner.dispatch_signal.assert_not_called()
+        manifest.write_bytes(original)
+        if switch == 'from_binary':
+            _write_conduit_frame(conduit)
+        else:
+            frame.write_bytes(initial)
+        loop.tick_once(binding)
+        runner.dispatch_signal.assert_called_once()
+
     @pytest.mark.parametrize('prediction', [0.0, 0.35, 1.0])
     def test_cash_spot_target_dispatches_as_float(self, tmp_path: Path, prediction: float) -> None:
 
