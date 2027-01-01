@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -364,45 +365,12 @@ class PredictLoop:
     ) -> tuple[Signal, int] | None:
         '''Build the Signal for this tick, or None when no fresh data.'''
 
-        manifest = self._read_manifest()
-        if manifest is None:
+        snapshot = self._read_prediction(binding)
+        if snapshot is None:
             return None
 
-        generated_at = self._parse_generated_at(manifest)
-        if generated_at is None:
-            return None
-
-        if (self._clock() - generated_at).total_seconds() > _MAX_MANIFEST_AGE_SECONDS:
-            _log.warning(
-                'stale serving manifest, skipping tick',
-                extra={
-                    'series': binding.series,
-                    'generated_at': generated_at.isoformat(),
-                },
-            )
-            return None
-
+        entry, row = snapshot
         series = binding.series
-        entry = manifest.get('series', {}).get(series)
-        if entry is None:
-            _log.warning(
-                'series missing from serving manifest, skipping tick',
-                extra={'series': series},
-            )
-            return None
-
-        rel_path = entry.get('path')
-        if not isinstance(rel_path, str) or not rel_path:
-            _log.warning(
-                'serving manifest entry missing path, skipping tick',
-                extra={'series': series},
-            )
-            return None
-
-        row = self._latest_usable_row(rel_path)
-        if row is None:
-            return None
-
         ts = int(row['ts'])
         key = (binding.strategy_id, series)
         if ts <= self._last_ts.get(key, -1):
@@ -560,22 +528,70 @@ class PredictLoop:
         self._last_skip[key] = (ts, reasons)
         _log.warning(message, extra=extra)
 
-    def _read_manifest(self) -> dict[str, Any] | None:
-        '''Read and parse the Conduit serving manifest, or None on miss.'''
+    def _read_prediction(self, binding: SignalBinding) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        '''Read a row only if the same manifest stayed published throughout the read.'''
 
         path = self._conduit_dir / _MANIFEST_NAME
-        if not path.is_file():
-            _log.warning('serving manifest not found', extra={'path': str(path)})
+        try:
+            with path.open(encoding='utf-8') as handle:
+                snapshot = self._read_published_row(binding, json.load(handle))
+                if snapshot is None:
+                    return None
+                if not os.path.samestat(os.fstat(handle.fileno()), path.stat()):
+                    _log.info('serving manifest replaced during prediction read, skipping tick')
+                    return None
+                return snapshot
+        except FileNotFoundError as exc:
+            _log.warning('serving manifest not found or prediction frame missing', extra={'path': exc.filename})
             return None
 
-        with path.open(encoding='utf-8') as handle:
-            data = json.load(handle)
+    def _read_published_row(  # noqa: PLR0911 - one return per Conduit skip condition
+        self,
+        binding: SignalBinding,
+        manifest: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        '''Resolve the manifest entry and its latest usable prediction together.'''
 
-        if not isinstance(data, dict):
-            _log.warning('serving manifest is not a mapping', extra={'path': str(path)})
+        if not isinstance(manifest, dict):
+            _log.warning('serving manifest is not a mapping')
             return None
 
-        return data
+        generated_at = self._parse_generated_at(manifest)
+        if generated_at is None:
+            return None
+
+        if (self._clock() - generated_at).total_seconds() > _MAX_MANIFEST_AGE_SECONDS:
+            _log.warning(
+                'stale serving manifest, skipping tick',
+                extra={
+                    'series': binding.series,
+                    'generated_at': generated_at.isoformat(),
+                },
+            )
+            return None
+
+        series = binding.series
+        entry = manifest.get('series', {}).get(series)
+        if entry is None:
+            _log.warning(
+                'series missing from serving manifest, skipping tick',
+                extra={'series': series},
+            )
+            return None
+
+        rel_path = entry.get('path')
+        if not isinstance(rel_path, str) or not rel_path:
+            _log.warning(
+                'serving manifest entry missing path, skipping tick',
+                extra={'series': series},
+            )
+            return None
+
+        row = self._latest_usable_row(rel_path)
+        if row is None:
+            return None
+
+        return entry, row
 
     def _parse_generated_at(self, manifest: dict[str, Any]) -> datetime | None:
         '''Parse the manifest `generated_at` ISO8601 timestamp as UTC.'''

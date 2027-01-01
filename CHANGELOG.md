@@ -971,3 +971,9 @@
 ### Update
 
 - Update [`README.md`](README.md) to describe `_prediction_mode`, a signed `_preds` and the declared trade contract
+
+## v0.77.1 on 1st of January, 2027
+
+### Fix
+
+- Skip a [prediction](nexus/strategy/predict_loop.py) if the serving manifest changes while reading its Arrow file. Retry the bar on the next poll so a cohort switch cannot pair a prediction with the previous contract.
